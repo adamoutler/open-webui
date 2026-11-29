@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import logging
 import os
+import secrets
 import uuid
 from datetime import datetime, timedelta
 from threading import Lock
@@ -20,6 +21,7 @@ from fastapi import BackgroundTasks, Depends, HTTPException, Request, Response, 
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
+    CUSTOM_API_KEY_HEADER,
     ENABLE_OTEL,
     ENABLE_PASSWORD_VALIDATION,
     LICENSE_BLOB,
@@ -47,6 +49,7 @@ log = logging.getLogger(__name__)
 SESSION_SECRET = WEBUI_SECRET_KEY
 ALGORITHM = 'HS256'
 PASSWORD_BCRYPT_MAX_BYTES = 72
+VERIFIED_USER_ROLES = {'user', 'admin'}
 
 # Auth Utils
 
@@ -381,8 +384,7 @@ def extract_token_from_auth_header(auth_header: str):
 
 
 def create_api_key():
-    key = str(uuid.uuid4()).replace('-', '')
-    return f'sk-{key}'
+    return f'sk-{secrets.token_hex(32)}'
 
 
 def get_http_authorization_cred(auth_header: str | None):
@@ -403,19 +405,26 @@ async def get_current_user(
     # Use short-lived auth sessions so streaming requests do not retain DB connections.
 ):
     token = None
+    from_cookie = False
 
     if auth_token is not None:
         token = auth_token.credentials
-
-    if token is None and 'token' in request.cookies:
+        from_cookie = False
+    elif CUSTOM_API_KEY_HEADER and (custom_key := request.headers.get(CUSTOM_API_KEY_HEADER)) is not None:
+        token = custom_key
+        from_cookie = False
+    elif 'token' in request.cookies:
         token = request.cookies.get('token')
-
-    # Fallback to request.state.token (set by middleware, e.g. for x-api-key)
-    if token is None and hasattr(request.state, 'token') and request.state.token:
+        from_cookie = True
+    elif hasattr(request.state, 'token') and request.state.token:
         token = request.state.token.credentials
+        from_cookie = False
 
     if token is None:
         raise HTTPException(status_code=401, detail='Not authenticated')
+
+    if token.startswith('sk-') and from_cookie:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.INVALID_TOKEN)
 
     # auth by api key
     if token.startswith('sk-'):
@@ -510,6 +519,9 @@ async def get_current_user(
 
 
 async def get_current_user_by_api_key(request, api_key: str):
+    if not getattr(request.state, 'enable_api_keys', True):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.API_KEY_NOT_ALLOWED)
+
     # Each function call manages its own short-lived session internally
     user = await Users.get_user_by_api_key(api_key)
 
@@ -517,6 +529,12 @@ async def get_current_user_by_api_key(request, api_key: str):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=ERROR_MESSAGES.INVALID_TOKEN,
+        )
+
+    if user.role not in VERIFIED_USER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
     config_values = await Config.get_many(
@@ -567,9 +585,6 @@ async def get_current_user_by_api_key(request, api_key: str):
     return user
 
 
-VERIFIED_USER_ROLES = {'user', 'admin'}
-
-
 def get_verified_user(user=Depends(get_current_user)):
     if user.role not in VERIFIED_USER_ROLES:
         raise HTTPException(
@@ -605,14 +620,26 @@ async def get_verified_user_by_id(user_id: str | None):
 
 async def get_optional_verified_user_from_request(request: Request):
     token = None
+    from_cookie = False
+
     auth_token = get_http_authorization_cred(request.headers.get('Authorization'))
     if auth_token:
         token = auth_token.credentials
-    if token is None:
+        from_cookie = False
+    elif CUSTOM_API_KEY_HEADER and (custom_key := request.headers.get(CUSTOM_API_KEY_HEADER)) is not None:
+        token = custom_key
+        from_cookie = False
+    elif 'token' in request.cookies:
         token = request.cookies.get('token')
-    if token is None and getattr(request.state, 'token', None):
+        from_cookie = True
+    elif getattr(request.state, 'token', None):
         token = request.state.token.credentials
+        from_cookie = False
+
     if not token:
+        return None
+
+    if token.startswith('sk-') and from_cookie:
         return None
 
     try:
@@ -771,4 +798,14 @@ async def create_session_response(
 async def get_human_user(request: Request, user=Depends(get_current_user)):
     if request.state.auth_type != 'jwt' or request.state.claims.get('typ', 'session') != 'session':
         raise HTTPException(403, 'A human session is required.')
+    return user
+
+
+async def get_verified_human_user(user=Depends(get_human_user)):
+    """Require an active human session belonging to a verified user role."""
+    if user is None or user.role not in VERIFIED_USER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
     return user
