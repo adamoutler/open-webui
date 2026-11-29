@@ -47,6 +47,7 @@ from open_webui.utils.access_control import fill_missing_permissions, get_permis
 from open_webui.utils.auth import (
     create_api_key,
     get_admin_user,
+    get_human_user,
     get_password_hash,
     get_verified_user,
     revoke_user_tokens,
@@ -1010,6 +1011,7 @@ async def rotate_user_api_key_by_id(
     response: Response,
     user_id: str,
     session_user: UserModel = Depends(get_admin_user),
+    _human_user=Depends(get_human_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     target_user = await Users.get_user_by_id(user_id, db=db)
@@ -1027,7 +1029,10 @@ async def rotate_user_api_key_by_id(
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.API_KEY_CREATION_NOT_ALLOWED)
 
     api_key = create_api_key()
-    await Users.update_user_api_key_by_id(user_id, api_key, db=db)
+    try:
+        await Users.update_user_api_key_by_id(user_id, api_key, db=db)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     await publish_event(
         request,
         EVENTS.AUTH_API_KEY_CREATED,
