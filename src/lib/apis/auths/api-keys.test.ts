@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
 import {
 	formatLocalDateInput,
 	parseLocalEndOfDayEpoch
@@ -10,13 +11,17 @@ import {
 	type ApiKeyCreatedRecord,
 	type ApiKeyRecord
 } from './index';
+import { confirmation } from './reauth';
 
-const makeJsonResponse = (body: unknown, ok = true, status = 200) =>
-	({
+const makeJsonResponse = (body: unknown, ok = true, status = 200) => {
+	const json = vi.fn().mockResolvedValue(body);
+	return {
 		ok,
 		status,
-		json: vi.fn().mockResolvedValue(body)
-	}) as unknown as Response;
+		json,
+		clone: () => ({ json: vi.fn().mockResolvedValue(body) })
+	} as unknown as Response;
+};
 
 describe('auths multi-API-key client', () => {
 	const token = 'test-jwt-token';
@@ -29,6 +34,7 @@ describe('auths multi-API-key client', () => {
 	});
 
 	afterEach(() => {
+		confirmation.set(null);
 		vi.unstubAllGlobals();
 		vi.restoreAllMocks();
 	});
@@ -54,9 +60,33 @@ describe('auths multi-API-key client', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(fetchMock).toHaveBeenCalledWith('/api/v1/auths/api_keys', {
 			method: 'GET',
+			credentials: 'same-origin',
 			headers: {
 				'Content-Type': 'application/json',
 				Authorization: `Bearer ${token}`
+			}
+		});
+	});
+
+	it('getAPIKeys omits Authorization header for cookie sessions and includes it when token is supplied', async () => {
+		fetchMock.mockResolvedValueOnce(makeJsonResponse([]));
+		await getAPIKeys('');
+		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/auths/api_keys', {
+			method: 'GET',
+			credentials: 'same-origin',
+			headers: {
+				'Content-Type': 'application/json'
+			}
+		});
+
+		fetchMock.mockResolvedValueOnce(makeJsonResponse([]));
+		await getAPIKeys('jwt-123');
+		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/auths/api_keys', {
+			method: 'GET',
+			credentials: 'same-origin',
+			headers: {
+				'Content-Type': 'application/json',
+				Authorization: 'Bearer jwt-123'
 			}
 		});
 	});
@@ -83,6 +113,7 @@ describe('auths multi-API-key client', () => {
 		expect(result).toEqual(created);
 		expect(fetchMock).toHaveBeenCalledWith('/api/v1/auths/api_keys', {
 			method: 'POST',
+			credentials: 'same-origin',
 			headers: {
 				'Content-Type': 'application/json',
 				Authorization: `Bearer ${token}`
@@ -113,11 +144,96 @@ describe('auths multi-API-key client', () => {
 		expect(result).toEqual(created);
 		expect(fetchMock).toHaveBeenCalledWith('/api/v1/auths/api_keys', {
 			method: 'POST',
+			credentials: 'same-origin',
 			headers: {
 				'Content-Type': 'application/json',
 				Authorization: `Bearer ${token}`
 			},
 			body: JSON.stringify({ name: 'Permanent Integration', expires_at: null })
+		});
+	});
+
+	it('createNamedAPIKey routes through confirmedPost and retries after step-up confirmation', async () => {
+		const created: ApiKeyCreatedRecord = {
+			id: 'key_4',
+			name: 'Bot',
+			key_prefix: 'sk-...gh78',
+			expires_at: null,
+			last_used_at: null,
+			created_at: 1700000000,
+			updated_at: 1700000000,
+			is_expired: false,
+			api_key: 'sk-secret-value-gh78'
+		};
+		fetchMock
+			.mockResolvedValueOnce(makeJsonResponse({ detail: 'reauthentication_required' }, false, 403))
+			.mockResolvedValueOnce(makeJsonResponse(created, true, 201));
+
+		const promise = createNamedAPIKey('', { name: 'Bot', expires_at: null });
+		await vi.waitFor(() => {
+			expect(get(confirmation)).not.toBeNull();
+		});
+		expect(get(confirmation)?.action).toBe('key');
+		get(confirmation)?.finish(true);
+
+		const result = await promise;
+		expect(result).toEqual(created);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/auths/api_keys', {
+			method: 'POST',
+			credentials: 'same-origin',
+			headers: {
+				'Content-Type': 'application/json'
+			},
+			body: JSON.stringify({ name: 'Bot', expires_at: null })
+		});
+		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/auths/api_keys', {
+			method: 'POST',
+			credentials: 'same-origin',
+			headers: {
+				'Content-Type': 'application/json'
+			},
+			body: JSON.stringify({ name: 'Bot', expires_at: null })
+		});
+	});
+
+	it('createNamedAPIKey propagates AbortError when step-up confirmation is cancelled', async () => {
+		fetchMock.mockResolvedValueOnce(
+			makeJsonResponse({ detail: 'reauthentication_required' }, false, 403)
+		);
+
+		const promise = createNamedAPIKey('', { name: 'Bot', expires_at: null });
+		await vi.waitFor(() => {
+			expect(get(confirmation)).not.toBeNull();
+		});
+		get(confirmation)?.finish(false);
+
+		await expect(promise).rejects.toSatisfy(
+			(error: unknown) => error instanceof DOMException && error.name === 'AbortError'
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('deleteAPIKeyById omits Authorization header for cookie sessions and includes it when token is supplied', async () => {
+		fetchMock.mockResolvedValueOnce(makeJsonResponse(true));
+		await deleteAPIKeyById('', 'key-1');
+		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/auths/api_keys/key-1', {
+			method: 'DELETE',
+			credentials: 'same-origin',
+			headers: {
+				'Content-Type': 'application/json'
+			}
+		});
+
+		fetchMock.mockResolvedValueOnce(makeJsonResponse(true));
+		await deleteAPIKeyById('jwt-123', 'key-1');
+		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/auths/api_keys/key-1', {
+			method: 'DELETE',
+			credentials: 'same-origin',
+			headers: {
+				'Content-Type': 'application/json',
+				Authorization: 'Bearer jwt-123'
+			}
 		});
 	});
 
@@ -129,6 +245,7 @@ describe('auths multi-API-key client', () => {
 		expect(result).toBe(true);
 		expect(fetchMock).toHaveBeenCalledWith('/api/v1/auths/api_keys/key%2Fwith%20spaces%3F1', {
 			method: 'DELETE',
+			credentials: 'same-origin',
 			headers: {
 				'Content-Type': 'application/json',
 				Authorization: `Bearer ${token}`

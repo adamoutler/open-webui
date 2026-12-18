@@ -1,0 +1,8 @@
+3fb0e6b6bd011bc7d9f5f146f75dc0e4cd47571d17852b37994ebb46aa8ac97f  src/lib/apis/auths/index.ts
+badc5e4e73239b84ae84ca030cf45f537b7815359e1795b23ea3d261c22b6190  src/lib/apis/auths/api-keys.test.ts
+29b85c158eb3a98c4b4c5521238b821c02efea5785f2522d369316f3761164c1  src/lib/components/chat/Settings/Account.svelte
+2d2e436412c525df21ece9d90cde1171d5fd16f44e76f4805ebfd7147a316d5e  src/lib/components/chat/Settings/Account/ApiKeys.svelte
+7792a2eab4510f3003fe237c432ebe16f94545e4632d42f05449b1d3ee37c10a  docs/qa/OI-12/git-diff.patch
+d36fb2f0863b078a3c810188cb4ddef910dc8b69a4750ed368729cd0150d72de  docs/qa/OI-12/unit-test-results.txt
+ecb9bb4bfdbfc64d84aedb9d622a2566c800c83f9bc63bd0f759b6b85b45e98d  docs/qa/OI-12/build-check.txt
+f588f78dd5151d8997e2e16918a1f8539b3413c62e5f5c902991c1ebd6077177  docs/qa/OI-12/message-to-reality-checker.md

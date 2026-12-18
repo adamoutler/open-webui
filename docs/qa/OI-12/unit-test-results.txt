@@ -1,0 +1,12 @@
+=== npx vitest run src/lib/apis/auths/api-keys.test.ts ===
+
+ RUN  v1.6.1 /home/adamoutler/MeatloafBot/active-projects/open-webui
+
+ ✓ src/lib/apis/auths/api-keys.test.ts  (22 tests) 119ms
+
+ Test Files  1 passed (1)
+      Tests  22 passed (22)
+   Start at  18:57:16
+   Duration  1.69s (transform 841ms, setup 0ms, collect 1.06s, tests 119ms, environment 0ms, prepare 93ms)
+
+EXIT_CODE=0

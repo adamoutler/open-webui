@@ -1,0 +1,380 @@
+diff --git a/src/lib/apis/auths/api-keys.test.ts b/src/lib/apis/auths/api-keys.test.ts
+index 90b893af..f3fbc0da 100644
+--- a/src/lib/apis/auths/api-keys.test.ts
++++ b/src/lib/apis/auths/api-keys.test.ts
+@@ -1,4 +1,5 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { get } from 'svelte/store';
+ import {
+ 	formatLocalDateInput,
+ 	parseLocalEndOfDayEpoch
+@@ -10,13 +11,17 @@ import {
+ 	type ApiKeyCreatedRecord,
+ 	type ApiKeyRecord
+ } from './index';
++import { confirmation } from './reauth';
+ 
+-const makeJsonResponse = (body: unknown, ok = true, status = 200) =>
+-	({
++const makeJsonResponse = (body: unknown, ok = true, status = 200) => {
++	const json = vi.fn().mockResolvedValue(body);
++	return {
+ 		ok,
+ 		status,
+-		json: vi.fn().mockResolvedValue(body)
+-	}) as unknown as Response;
++		json,
++		clone: () => ({ json: vi.fn().mockResolvedValue(body) })
++	} as unknown as Response;
++};
+ 
+ describe('auths multi-API-key client', () => {
+ 	const token = 'test-jwt-token';
+@@ -29,6 +34,7 @@ describe('auths multi-API-key client', () => {
+ 	});
+ 
+ 	afterEach(() => {
++		confirmation.set(null);
+ 		vi.unstubAllGlobals();
+ 		vi.restoreAllMocks();
+ 	});
+@@ -54,6 +60,7 @@ describe('auths multi-API-key client', () => {
+ 		expect(fetchMock).toHaveBeenCalledTimes(1);
+ 		expect(fetchMock).toHaveBeenCalledWith('/api/v1/auths/api_keys', {
+ 			method: 'GET',
++			credentials: 'same-origin',
+ 			headers: {
+ 				'Content-Type': 'application/json',
+ 				Authorization: `Bearer ${token}`
+@@ -61,6 +68,29 @@ describe('auths multi-API-key client', () => {
+ 		});
+ 	});
+ 
++	it('getAPIKeys omits Authorization header for cookie sessions and includes it when token is supplied', async () => {
++		fetchMock.mockResolvedValueOnce(makeJsonResponse([]));
++		await getAPIKeys('');
++		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/auths/api_keys', {
++			method: 'GET',
++			credentials: 'same-origin',
++			headers: {
++				'Content-Type': 'application/json'
++			}
++		});
++
++		fetchMock.mockResolvedValueOnce(makeJsonResponse([]));
++		await getAPIKeys('jwt-123');
++		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/auths/api_keys', {
++			method: 'GET',
++			credentials: 'same-origin',
++			headers: {
++				'Content-Type': 'application/json',
++				Authorization: 'Bearer jwt-123'
++			}
++		});
++	});
++
+ 	it('createNamedAPIKey sends POST /api/v1/auths/api_keys with numeric expires_at', async () => {
+ 		const created: ApiKeyCreatedRecord = {
+ 			id: 'key_2',
+@@ -83,6 +113,7 @@ describe('auths multi-API-key client', () => {
+ 		expect(result).toEqual(created);
+ 		expect(fetchMock).toHaveBeenCalledWith('/api/v1/auths/api_keys', {
+ 			method: 'POST',
++			credentials: 'same-origin',
+ 			headers: {
+ 				'Content-Type': 'application/json',
+ 				Authorization: `Bearer ${token}`
+@@ -113,6 +144,7 @@ describe('auths multi-API-key client', () => {
+ 		expect(result).toEqual(created);
+ 		expect(fetchMock).toHaveBeenCalledWith('/api/v1/auths/api_keys', {
+ 			method: 'POST',
++			credentials: 'same-origin',
+ 			headers: {
+ 				'Content-Type': 'application/json',
+ 				Authorization: `Bearer ${token}`
+@@ -121,6 +153,90 @@ describe('auths multi-API-key client', () => {
+ 		});
+ 	});
+ 
++	it('createNamedAPIKey routes through confirmedPost and retries after step-up confirmation', async () => {
++		const created: ApiKeyCreatedRecord = {
++			id: 'key_4',
++			name: 'Bot',
++			key_prefix: 'sk-...gh78',
++			expires_at: null,
++			last_used_at: null,
++			created_at: 1700000000,
++			updated_at: 1700000000,
++			is_expired: false,
++			api_key: 'sk-secret-value-gh78'
++		};
++		fetchMock
++			.mockResolvedValueOnce(makeJsonResponse({ detail: 'reauthentication_required' }, false, 403))
++			.mockResolvedValueOnce(makeJsonResponse(created, true, 201));
++
++		const promise = createNamedAPIKey('', { name: 'Bot', expires_at: null });
++		await vi.waitFor(() => {
++			expect(get(confirmation)).not.toBeNull();
++		});
++		expect(get(confirmation)?.action).toBe('key');
++		get(confirmation)?.finish(true);
++
++		const result = await promise;
++		expect(result).toEqual(created);
++		expect(fetchMock).toHaveBeenCalledTimes(2);
++		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/auths/api_keys', {
++			method: 'POST',
++			credentials: 'same-origin',
++			headers: {
++				'Content-Type': 'application/json'
++			},
++			body: JSON.stringify({ name: 'Bot', expires_at: null })
++		});
++		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/auths/api_keys', {
++			method: 'POST',
++			credentials: 'same-origin',
++			headers: {
++				'Content-Type': 'application/json'
++			},
++			body: JSON.stringify({ name: 'Bot', expires_at: null })
++		});
++	});
++
++	it('createNamedAPIKey propagates AbortError when step-up confirmation is cancelled', async () => {
++		fetchMock.mockResolvedValueOnce(
++			makeJsonResponse({ detail: 'reauthentication_required' }, false, 403)
++		);
++
++		const promise = createNamedAPIKey('', { name: 'Bot', expires_at: null });
++		await vi.waitFor(() => {
++			expect(get(confirmation)).not.toBeNull();
++		});
++		get(confirmation)?.finish(false);
++
++		await expect(promise).rejects.toSatisfy(
++			(error: unknown) => error instanceof DOMException && error.name === 'AbortError'
++		);
++		expect(fetchMock).toHaveBeenCalledTimes(1);
++	});
++
++	it('deleteAPIKeyById omits Authorization header for cookie sessions and includes it when token is supplied', async () => {
++		fetchMock.mockResolvedValueOnce(makeJsonResponse(true));
++		await deleteAPIKeyById('', 'key-1');
++		expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/auths/api_keys/key-1', {
++			method: 'DELETE',
++			credentials: 'same-origin',
++			headers: {
++				'Content-Type': 'application/json'
++			}
++		});
++
++		fetchMock.mockResolvedValueOnce(makeJsonResponse(true));
++		await deleteAPIKeyById('jwt-123', 'key-1');
++		expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/auths/api_keys/key-1', {
++			method: 'DELETE',
++			credentials: 'same-origin',
++			headers: {
++				'Content-Type': 'application/json',
++				Authorization: 'Bearer jwt-123'
++			}
++		});
++	});
++
+ 	it('deleteAPIKeyById sends DELETE with encodeURIComponent(id) and Bearer header', async () => {
+ 		fetchMock.mockResolvedValueOnce(makeJsonResponse(true));
+ 
+@@ -129,6 +245,7 @@ describe('auths multi-API-key client', () => {
+ 		expect(result).toBe(true);
+ 		expect(fetchMock).toHaveBeenCalledWith('/api/v1/auths/api_keys/key%2Fwith%20spaces%3F1', {
+ 			method: 'DELETE',
++			credentials: 'same-origin',
+ 			headers: {
+ 				'Content-Type': 'application/json',
+ 				Authorization: `Bearer ${token}`
+diff --git a/src/lib/apis/auths/index.ts b/src/lib/apis/auths/index.ts
+index 0a3eee4b..632e05a7 100644
+--- a/src/lib/apis/auths/index.ts
++++ b/src/lib/apis/auths/index.ts
+@@ -630,19 +630,18 @@ export type ApiKeyCreatedRecord = ApiKeyRecord & {
+ 
+ const apiKeysRequest = async <T>(
+ 	path: string,
+-	method: 'GET' | 'POST' | 'DELETE',
+-	token: string,
+-	body?: object
++	method: 'GET' | 'DELETE',
++	token: string = getAccessToken()
+ ): Promise<T | null> => {
+ 	let error: unknown = null;
+ 
+ 	const res = await fetch(`${WEBUI_API_BASE_URL}${path}`, {
+ 		method,
++		credentials: 'same-origin',
+ 		headers: {
+ 			'Content-Type': 'application/json',
+-			Authorization: `Bearer ${token}`
+-		},
+-		...(body !== undefined ? { body: JSON.stringify(body) } : {})
++			...(token && { Authorization: `Bearer ${token}` })
++		}
+ 	})
+ 		.then(async (res) => {
+ 			if (!res.ok) throw await res.json();
+@@ -661,7 +660,7 @@ const apiKeysRequest = async <T>(
+ 	return res;
+ };
+ 
+-export const getAPIKeys = async (token: string): Promise<ApiKeyRecord[]> => {
++export const getAPIKeys = async (token: string = getAccessToken()): Promise<ApiKeyRecord[]> => {
+ 	return (await apiKeysRequest<ApiKeyRecord[]>('/auths/api_keys', 'GET', token)) ?? [];
+ };
+ 
+@@ -669,14 +668,22 @@ export const createNamedAPIKey = async (
+ 	token: string,
+ 	body: { name: string; expires_at?: number | null }
+ ): Promise<ApiKeyCreatedRecord> => {
+-	const res = await apiKeysRequest<ApiKeyCreatedRecord>('/auths/api_keys', 'POST', token, body);
+-	if (!res) {
++	const effectiveToken = token || getAccessToken();
++	const response = await confirmedPost('/auths/api_keys', 'key', body, effectiveToken);
++	const result = await response.json().catch(() => null);
++	if (!response.ok) {
++		throw result?.detail ?? 'Failed to create API key';
++	}
++	if (!result) {
+ 		throw new Error('Failed to create API key');
+ 	}
+-	return res;
++	return result as ApiKeyCreatedRecord;
+ };
+ 
+-export const deleteAPIKeyById = async (token: string, id: string): Promise<boolean> => {
++export const deleteAPIKeyById = async (
++	token: string = getAccessToken(),
++	id: string
++): Promise<boolean> => {
+ 	const res = await apiKeysRequest<boolean>(
+ 		`/auths/api_keys/${encodeURIComponent(id)}`,
+ 		'DELETE',
+diff --git a/src/lib/components/chat/Settings/Account.svelte b/src/lib/components/chat/Settings/Account.svelte
+index 7e652933..ea550116 100644
+--- a/src/lib/components/chat/Settings/Account.svelte
++++ b/src/lib/components/chat/Settings/Account.svelte
+@@ -6,7 +6,7 @@
+ 		canUseApiKeys
+ 	} from '$lib/utils/settings-access';
+ 	import { toast } from 'svelte-sonner';
+-	import { onMount, getContext, tick } from 'svelte';
++	import { onMount, getContext } from 'svelte';
+ 
+ 	import { user, config, settings } from '$lib/stores';
+ 	import { updateUserProfile, getSessionUser } from '$lib/apis/auths';
+@@ -26,13 +26,12 @@
+ 	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
+ 	import UserSettingSection from './UserSettingSection.svelte';
+ 	import AdvancedParams from './Advanced/AdvancedParams.svelte';
+-	import ChevronRight from '$lib/components/icons/ChevronRight.svelte';
+ 	import ModelSettingsSection from '$lib/components/workspace/Models/ModelSettingsSection.svelte';
+ 
+ 	const i18n = getContext('i18n');
+ 
+ 	export let saveHandler: () => void | Promise<void>;
+-	export let saveSettings: Function;
++	export let saveSettings: (updated: Record<string, unknown>) => void | Promise<void>;
+ 
+ 	let profileImageUrl = $user?.profile_image_url ?? '';
+ 	let savedBannerUrl: string | null = null;
+@@ -193,7 +192,7 @@
+ 
+ 	const saveAdvancedSettings = async () => {
+ 		if (!canEditSystemPrompt && !canEditParams) return true;
+-		const updated: Record<string, any> = {};
++		const updated: Record<string, unknown> = {};
+ 		if (canEditSystemPrompt) {
+ 			updated.system = system !== '' ? system : null;
+ 		}
+@@ -538,9 +537,7 @@
+ 
+ 				{#if hasShownAPIKeys}
+ 					<div class={showAPIKeys ? 'flex flex-col gap-2' : 'hidden'}>
+-						<ApiKeys />
+-					</div>
+-				{/if}
++						<ApiKeys visible={showAPIKeys} />
+ 					</div>
+ 				{/if}
+ 			</UserSettingSection>
+diff --git a/src/lib/components/chat/Settings/Account/ApiKeys.svelte b/src/lib/components/chat/Settings/Account/ApiKeys.svelte
+index 6311ec9f..06212594 100644
+--- a/src/lib/components/chat/Settings/Account/ApiKeys.svelte
++++ b/src/lib/components/chat/Settings/Account/ApiKeys.svelte
+@@ -32,6 +32,7 @@
+ 		getAPIKeys,
+ 		type ApiKeyRecord
+ 	} from '$lib/apis/auths';
++	import { getAccessToken } from '$lib/stores/session';
+ 	import { copyToClipboard } from '$lib/utils';
+ 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
+ 	import SensitiveInput from '$lib/components/common/SensitiveInput.svelte';
+@@ -39,6 +40,8 @@
+ 
+ 	dayjs.extend(localizedFormat);
+ 
++	export let visible = true;
++
+ 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
+ 
+ 	type ExpiryPreset = '30d' | '90d' | '1y' | 'never' | 'custom';
+@@ -99,6 +102,8 @@
+ 		revealedKeyCopied = false;
+ 	};
+ 
++	$: if (!visible && revealedKey) dismissRevealedKey();
++
+ 	const resetCreateForm = () => {
+ 		newKeyName = '';
+ 		expiryPreset = '90d';
+@@ -155,7 +160,7 @@
+ 		loading = true;
+ 		loadError = '';
+ 		try {
+-			keys = await getAPIKeys(localStorage.token);
++			keys = await getAPIKeys(getAccessToken());
+ 		} catch (error) {
+ 			loadError = formatError(error);
+ 			toast.error(loadError);
+@@ -183,7 +188,7 @@
+ 
+ 		submitting = true;
+ 		try {
+-			const created = await createNamedAPIKey(localStorage.token, {
++			const created = await createNamedAPIKey(getAccessToken(), {
+ 				name: trimmedName,
+ 				expires_at: expiresAt
+ 			});
+@@ -197,6 +202,7 @@
+ 			resetCreateForm();
+ 			toast.success($i18n.t('API Key created.'));
+ 		} catch (error) {
++			if (error instanceof DOMException && error.name === 'AbortError') return;
+ 			toast.error(formatError(error));
+ 		} finally {
+ 			submitting = false;
+@@ -228,7 +234,7 @@
+ 		revokeTarget = null;
+ 		revokingId = target.id;
+ 		try {
+-			const deleted = await deleteAPIKeyById(localStorage.token, target.id);
++			const deleted = await deleteAPIKeyById(getAccessToken(), target.id);
+ 			if (deleted) {
+ 				if (target.id === revealedKeyId) dismissRevealedKey();
+ 				keys = keys.filter((item) => item.id !== target.id);
+@@ -455,7 +461,7 @@
+ 				<div class="flex items-center justify-between gap-2 py-1.5 first:pt-0.5 last:pb-0.5">
+ 					<div class="min-w-0 flex-1">
+ 						<div class="truncate text-xs font-medium text-base-800 dark:text-base-200">
+-							{key.name}
++							<bdi>{key.name}</bdi>
+ 						</div>
+ 						<div
+ 							class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] text-base-400 dark:text-base-500"

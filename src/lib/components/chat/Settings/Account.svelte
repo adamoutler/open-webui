@@ -6,7 +6,7 @@
 		canUseApiKeys
 	} from '$lib/utils/settings-access';
 	import { toast } from 'svelte-sonner';
-	import { onMount, getContext, tick } from 'svelte';
+	import { onMount, getContext } from 'svelte';
 
 	import { user, config, settings } from '$lib/stores';
 	import { updateUserProfile, getSessionUser } from '$lib/apis/auths';
@@ -26,13 +26,12 @@
 	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
 	import UserSettingSection from './UserSettingSection.svelte';
 	import AdvancedParams from './Advanced/AdvancedParams.svelte';
-	import ChevronRight from '$lib/components/icons/ChevronRight.svelte';
 	import ModelSettingsSection from '$lib/components/workspace/Models/ModelSettingsSection.svelte';
 
 	const i18n = getContext('i18n');
 
 	export let saveHandler: () => void | Promise<void>;
-	export let saveSettings: Function;
+	export let saveSettings: (updated: Record<string, unknown>) => void | Promise<void>;
 
 	let profileImageUrl = $user?.profile_image_url ?? '';
 	let savedBannerUrl: string | null = null;
@@ -193,7 +192,7 @@
 
 	const saveAdvancedSettings = async () => {
 		if (!canEditSystemPrompt && !canEditParams) return true;
-		const updated: Record<string, any> = {};
+		const updated: Record<string, unknown> = {};
 		if (canEditSystemPrompt) {
 			updated.system = system !== '' ? system : null;
 		}
@@ -538,9 +537,7 @@
 
 				{#if hasShownAPIKeys}
 					<div class={showAPIKeys ? 'flex flex-col gap-2' : 'hidden'}>
-						<ApiKeys />
-					</div>
-				{/if}
+						<ApiKeys visible={showAPIKeys} />
 					</div>
 				{/if}
 			</UserSettingSection>

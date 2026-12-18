@@ -32,12 +32,15 @@
 		getAPIKeys,
 		type ApiKeyRecord
 	} from '$lib/apis/auths';
+	import { getAccessToken } from '$lib/stores/session';
 	import { copyToClipboard } from '$lib/utils';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import SensitiveInput from '$lib/components/common/SensitiveInput.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
 
 	dayjs.extend(localizedFormat);
+
+	export let visible = true;
 
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
@@ -99,6 +102,8 @@
 		revealedKeyCopied = false;
 	};
 
+	$: if (!visible && revealedKey) dismissRevealedKey();
+
 	const resetCreateForm = () => {
 		newKeyName = '';
 		expiryPreset = '90d';
@@ -155,7 +160,7 @@
 		loading = true;
 		loadError = '';
 		try {
-			keys = await getAPIKeys(localStorage.token);
+			keys = await getAPIKeys(getAccessToken());
 		} catch (error) {
 			loadError = formatError(error);
 			toast.error(loadError);
@@ -183,7 +188,7 @@
 
 		submitting = true;
 		try {
-			const created = await createNamedAPIKey(localStorage.token, {
+			const created = await createNamedAPIKey(getAccessToken(), {
 				name: trimmedName,
 				expires_at: expiresAt
 			});
@@ -197,6 +202,7 @@
 			resetCreateForm();
 			toast.success($i18n.t('API Key created.'));
 		} catch (error) {
+			if (error instanceof DOMException && error.name === 'AbortError') return;
 			toast.error(formatError(error));
 		} finally {
 			submitting = false;
@@ -228,7 +234,7 @@
 		revokeTarget = null;
 		revokingId = target.id;
 		try {
-			const deleted = await deleteAPIKeyById(localStorage.token, target.id);
+			const deleted = await deleteAPIKeyById(getAccessToken(), target.id);
 			if (deleted) {
 				if (target.id === revealedKeyId) dismissRevealedKey();
 				keys = keys.filter((item) => item.id !== target.id);
@@ -455,7 +461,7 @@
 				<div class="flex items-center justify-between gap-2 py-1.5 first:pt-0.5 last:pb-0.5">
 					<div class="min-w-0 flex-1">
 						<div class="truncate text-xs font-medium text-base-800 dark:text-base-200">
-							{key.name}
+							<bdi>{key.name}</bdi>
 						</div>
 						<div
 							class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] text-base-400 dark:text-base-500"

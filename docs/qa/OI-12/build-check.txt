@@ -1,0 +1,13 @@
+=== ESLint ===
+ESLINT_EXIT_CODE=0
+=== Prettier ===
+Checking formatting...
+[warn] Ignored unknown option { pluginSearchDirs: ["."] }.
+[warn] Ignored unknown option { pluginSearchDirs: ["."] }.
+[warn] Ignored unknown option { pluginSearchDirs: ["."] }.
+[warn] Ignored unknown option { pluginSearchDirs: ["."] }.
+All matched files use Prettier code style!
+PRETTIER_EXIT_CODE=0
+=== i18n check ===
+i18n: translation placeholders verified.
+I18N_EXIT_CODE=0

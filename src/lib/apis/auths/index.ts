@@ -630,19 +630,18 @@ export type ApiKeyCreatedRecord = ApiKeyRecord & {
 
 const apiKeysRequest = async <T>(
 	path: string,
-	method: 'GET' | 'POST' | 'DELETE',
-	token: string,
-	body?: object
+	method: 'GET' | 'DELETE',
+	token: string = getAccessToken()
 ): Promise<T | null> => {
 	let error: unknown = null;
 
 	const res = await fetch(`${WEBUI_API_BASE_URL}${path}`, {
 		method,
+		credentials: 'same-origin',
 		headers: {
 			'Content-Type': 'application/json',
-			Authorization: `Bearer ${token}`
-		},
-		...(body !== undefined ? { body: JSON.stringify(body) } : {})
+			...(token && { Authorization: `Bearer ${token}` })
+		}
 	})
 		.then(async (res) => {
 			if (!res.ok) throw await res.json();
@@ -661,7 +660,7 @@ const apiKeysRequest = async <T>(
 	return res;
 };
 
-export const getAPIKeys = async (token: string): Promise<ApiKeyRecord[]> => {
+export const getAPIKeys = async (token: string = getAccessToken()): Promise<ApiKeyRecord[]> => {
 	return (await apiKeysRequest<ApiKeyRecord[]>('/auths/api_keys', 'GET', token)) ?? [];
 };
 
@@ -669,14 +668,22 @@ export const createNamedAPIKey = async (
 	token: string,
 	body: { name: string; expires_at?: number | null }
 ): Promise<ApiKeyCreatedRecord> => {
-	const res = await apiKeysRequest<ApiKeyCreatedRecord>('/auths/api_keys', 'POST', token, body);
-	if (!res) {
+	const effectiveToken = token || getAccessToken();
+	const response = await confirmedPost('/auths/api_keys', 'key', body, effectiveToken);
+	const result = await response.json().catch(() => null);
+	if (!response.ok) {
+		throw result?.detail ?? 'Failed to create API key';
+	}
+	if (!result) {
 		throw new Error('Failed to create API key');
 	}
-	return res;
+	return result as ApiKeyCreatedRecord;
 };
 
-export const deleteAPIKeyById = async (token: string, id: string): Promise<boolean> => {
+export const deleteAPIKeyById = async (
+	token: string = getAccessToken(),
+	id: string
+): Promise<boolean> => {
 	const res = await apiKeysRequest<boolean>(
 		`/auths/api_keys/${encodeURIComponent(id)}`,
 		'DELETE',
