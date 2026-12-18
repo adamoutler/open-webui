@@ -1,10 +1,12 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { getContext, onMount } from 'svelte';
 	const i18n = getContext<any>('i18n');
 
 	import { verifyImageConnection } from '$lib/apis/images';
 
+	import { settings } from '$lib/stores';
 	import Modal from '$lib/components/common/Modal.svelte';
 	import Plus from '$lib/components/icons/Plus.svelte';
 	import Minus from '$lib/components/icons/Minus.svelte';
@@ -84,7 +86,7 @@
 	const inputClass =
 		'bg-transparent outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
 	const selectClass =
-		'bg-transparent pr-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
+		'bg-transparent pe-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
 
 	$: typeLabel = {
 		openai: $i18n.t('OpenAI compatible'),
@@ -219,11 +221,9 @@
 
 		if (!validate()) return;
 
-		const res = await verifyImageConnection(localStorage.token, buildConnection()).catch(
-			(error) => {
-				toast.error(`${error}`);
-			}
-		);
+		const res = await verifyImageConnection(getAccessToken(), buildConnection()).catch((error) => {
+			toast.error(`${error}`);
+		});
 
 		if (show && Array.isArray(res)) {
 			// LiteLLM labels its image models; suggest only those when it does.
@@ -359,7 +359,10 @@
 									on:change={() => {
 										availableModelIds = [];
 									}}
-									class="text-xs text-base-700 dark:text-base-300 bg-transparent pr-5 outline-hidden"
+									class="text-xs text-base-700 dark:text-base-300 bg-transparent pe-5 outline-hidden {($settings?.highContrastMode ??
+									false)
+										? 'min-h-6'
+										: ''}"
 								>
 									<option value="openai">{$i18n.t('OpenAI compatible')}</option>
 									<option value="gemini">{$i18n.t('Gemini')}</option>
@@ -388,9 +391,10 @@
 											aria-pressed={supportedCapabilities[option.value] &&
 												capabilities[option.value]}
 											disabled={!supportedCapabilities[option.value]}
-											class="transition disabled:cursor-not-allowed {supportedCapabilities[
-												option.value
-											] && capabilities[option.value]
+											class="transition disabled:cursor-not-allowed {($settings?.highContrastMode ??
+											false)
+												? 'min-h-6'
+												: ''} {supportedCapabilities[option.value] && capabilities[option.value]
 												? 'text-base-700 dark:text-base-300'
 												: 'text-base-400 dark:text-base-600'}"
 											on:click={() => {
@@ -618,6 +622,7 @@
 								placeholder={$i18n.t('Add a model ID')}
 								list={availableModelIds.length ? 'image-model-id-suggestions' : undefined}
 								on:keydown={(event) => {
+									if (event.isComposing || event.keyCode === 229) return;
 									if (event.key === 'Enter') {
 										event.preventDefault();
 										addModelHandler();
@@ -636,6 +641,9 @@
 								<button
 									type="button"
 									aria-label={$i18n.t('Add')}
+									class={($settings?.highContrastMode ?? false)
+										? 'flex size-6 items-center justify-center'
+										: ''}
 									on:click={() => {
 										addModelHandler();
 									}}
@@ -671,6 +679,7 @@
 							<button
 								type="button"
 								class="flex items-center gap-1 text-xs text-base-500 dark:text-base-400 hover:text-base-700 dark:hover:text-base-200 transition mt-2"
+								aria-expanded={showAdvanced}
 								on:click={() => (showAdvanced = !showAdvanced)}
 							>
 								<svg
@@ -775,7 +784,7 @@
 										<select
 											id="image-connection-endpoint-method"
 											bind:value={endpointMethod}
-											class="text-xs text-base-700 dark:text-base-300 bg-transparent pr-5 outline-hidden"
+											class="text-xs text-base-700 dark:text-base-300 bg-transparent pe-5 outline-hidden"
 										>
 											<option value="">predict</option>
 											<option value="generateContent">generateContent</option>
@@ -871,7 +880,7 @@
 	</div>
 </Modal>
 
-<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants />
+<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants allowTeams={false} />
 
 <ConfirmDialog
 	bind:show={showDeleteConfirmDialog}

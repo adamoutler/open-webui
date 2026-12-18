@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { getContext, onMount, tick } from 'svelte';
 
@@ -36,7 +37,7 @@
 		model = null,
 		accessGrants = null
 	) => {
-		const result = await setRouterModelsConfig(localStorage.token, nextConfig).catch((err) => {
+		const result = await setRouterModelsConfig(getAccessToken(), nextConfig).catch((err) => {
 			toast.error(
 				Array.isArray(err?.detail)
 					? err.detail.map((entry) => entry.msg).join('\n')
@@ -48,12 +49,12 @@
 		if (result) {
 			routerModelsConfig = result;
 			if (model && accessGrants) {
-				await updateModelAccessGrants(localStorage.token, model.id, model.name, accessGrants).catch(
+				await updateModelAccessGrants(getAccessToken(), model.id, model.name, accessGrants).catch(
 					(err) => toast.error(`${err?.detail ?? err}`)
 				);
 			}
 			toast.success($i18n.t('Settings saved successfully!'));
-			models.set(await getModels(localStorage.token));
+			models.set(await getModels(getAccessToken()));
 			await initHandler();
 		}
 		return !!result;
@@ -91,7 +92,7 @@
 	};
 
 	onMount(async () => {
-		routerModelsConfig = await getRouterModelsConfig(localStorage.token).catch((err) => {
+		routerModelsConfig = await getRouterModelsConfig(getAccessToken()).catch((err) => {
 			toast.error(`${err?.detail ?? err}`);
 			return null;
 		});
@@ -101,9 +102,9 @@
 <RouterModelModal bind:show={showAddModel} onSubmit={addModelHandler} />
 
 <div class="shrink-0 -mx-1">
-	<div class="flex items-center gap-1 pr-1">
+	<div class="flex items-center gap-1 pe-1">
 		<button
-			class="flex flex-1 items-center justify-between gap-2 rounded-md px-1 py-1.5 text-left text-xs font-normal text-base-600 focus-visible:outline focus-visible:outline-2 dark:text-base-400"
+			class="flex flex-1 items-center justify-between gap-2 rounded-md px-1 py-1.5 text-start text-xs font-normal text-base-600 focus-visible:outline focus-visible:outline-2 dark:text-base-400"
 			type="button"
 			aria-expanded={expanded}
 			on:click={() => (expanded = !expanded)}
@@ -134,11 +135,11 @@
 	</div>
 
 	{#if expanded}
-		<div class="pl-3 pr-1 pb-1">
+		<div class="ps-3 pe-1 pb-1">
 			{#if routerModelsConfig === null}
-				<div class="py-1 text-xs text-base-400 dark:text-base-600">{$i18n.t('Loading...')}</div>
+				<div class="py-1 text-xs text-base-500 dark:text-base-400">{$i18n.t('Loading...')}</div>
 			{:else if routerModelsConfig.ROUTER_MODELS.length === 0}
-				<div class="py-1 text-xs text-base-400 dark:text-base-600">
+				<div class="py-1 text-xs text-base-500 dark:text-base-400">
 					{$i18n.t('settings.admin.models.routerModels.empty')}
 				</div>
 			{:else}

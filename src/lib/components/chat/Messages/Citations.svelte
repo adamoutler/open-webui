@@ -64,7 +64,9 @@
 		// except for plain [1] on a source with numbered paragraphs: that cites it as a whole.
 		const claimed = claim ? getClaimSpans(claim, fileSpans) : [];
 		const wholeSource =
-			!cited.length && (citation.paragraphs ?? []).some((paragraphs: any[]) => paragraphs?.length);
+			typeof sourceId === 'string' &&
+			!cited.length &&
+			(citation.paragraphs ?? []).some((paragraphs: any[]) => paragraphs?.length);
 		const marked = claimed.length ? claimed : wholeSource ? [] : fileSpans;
 		const metadata = (marked[0] ?? spans[0])?.metadata ?? citation.metadata?.[0];
 		const fileName = String(metadata?.name ?? citation.source?.name ?? '');
@@ -72,7 +74,7 @@
 			!readOnly &&
 			metadata?.file_id &&
 			!metadata.external &&
-			!['note', 'chat'].includes(citation.source?.type) &&
+			!['note', 'canvas', 'artifact', 'chat'].includes(citation.source?.type) &&
 			!isValidHttpUrl(fileName) &&
 			!/\.(doc|ppt|odt|ods|odp|rtf|epub|msg)$/i.test(fileName)
 		) {
@@ -188,7 +190,7 @@
 	{@const urlCitations = citations.filter((c) => c?.source?.name?.startsWith('http'))}
 	<div class=" py-1 -mx-0.5 w-full flex gap-1 items-center flex-wrap">
 		<button
-			class="text-xs font-normal text-base-600 dark:text-base-300 px-3.5 h-8 rounded-full hover:bg-base-100 dark:hover:bg-base-800 transition flex items-center gap-1 border border-base-50 dark:border-base-850/30"
+			class="text-xs font-normal text-base-600 dark:text-base-300 px-3.5 h-8 rounded-full hover:bg-base-100 dark:hover:bg-base-800 transition flex items-center gap-1 border border-base-100/30 dark:border-base-850/30"
 			aria-label={citations.length === 1
 				? $i18n.t('Toggle 1 source')
 				: $i18n.t('Toggle {{COUNT}} sources', { COUNT: citations.length })}
@@ -208,7 +210,7 @@
 								// LICENSE covers this Open WebUI fallback logo.
 								// Do not alter, remove, obscure, or replace it except as LICENSE permits:
 								// https://docs.openwebui.com/license.
-								e.target.src = '/favicon.png';
+								if (!e.target.src.endsWith('/favicon.png')) e.target.src = '/favicon.png';
 							}}
 						/>
 					{/each}
@@ -251,7 +253,7 @@
 						{idx + 1}
 					</div>
 					<div
-						class="flex-1 truncate hover:text-base-1000 dark:text-base-0/60 dark:hover:text-base-0 transition text-left"
+						class="flex-1 truncate hover:text-base-1000 dark:text-base-0/60 dark:hover:text-base-0 transition text-start"
 					>
 						{decodeString(citation.source.name)}
 					</div>

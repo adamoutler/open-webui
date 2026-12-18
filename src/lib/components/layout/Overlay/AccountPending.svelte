@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import DOMPurify from 'dompurify';
 	import { marked } from 'marked';
 
@@ -21,12 +22,11 @@
 			console.error(err);
 			return null;
 		});
-		localStorage.removeItem('token');
 		location.href = getLogoutRedirectUrl(res?.redirect_url);
 	};
 
 	onMount(async () => {
-		adminDetails = await getAdminDetails(localStorage.token).catch((err) => {
+		adminDetails = await getAdminDetails(getAccessToken()).catch((err) => {
 			console.error(err);
 			return null;
 		});
@@ -36,7 +36,7 @@
 <div
 	class="fixed inset-0 z-999 overflow-y-auto bg-base-0 text-base-1000 dark:bg-base-1000 dark:text-base-0"
 >
-	<div class="w-full absolute top-0 left-0 right-0 h-8 drag-region"></div>
+	<div class="w-full absolute top-0 start-0 end-0 h-8 drag-region"></div>
 	<main
 		id="main-content"
 		tabindex="-1"
@@ -87,7 +87,7 @@
 		</div>
 	</main>
 
-	<div class="fixed top-0 left-0 m-10 z-50">
+	<div class="fixed top-0 start-0 m-10 z-50">
 		<img
 			crossorigin="anonymous"
 			src="{WEBUI_BASE_URL}/static/favicon.png"

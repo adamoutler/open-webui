@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
+	import FolderTaskCount from '$lib/components/tasks/FolderTaskCount.svelte';
 	import { getContext } from 'svelte';
 	const i18n = getContext('i18n');
 
@@ -23,6 +25,7 @@
 	} from '$lib/apis/folders';
 	import { getChatsByFolderId } from '$lib/apis/chats';
 	import { refreshSidebar } from '$lib/stores/chatList';
+	import { refreshPins } from '$lib/stores/pins';
 	import { hasDirectory } from '$lib/utils/folders';
 
 	import FolderModal from '$lib/components/layout/Sidebar/Folders/FolderModal.svelte';
@@ -61,7 +64,7 @@
 
 		targetFolder.name = name;
 
-		const res = await updateFolderById(localStorage.token, targetFolder.id, {
+		const res = await updateFolderById(getAccessToken(), targetFolder.id, {
 			name,
 			...(meta ? { meta } : {}),
 			...(data ? { data } : {})
@@ -74,6 +77,7 @@
 
 		if (res) {
 			updateFolderDetails(targetFolder.id, res);
+			void refreshPins(getAccessToken());
 			targetFolder.name = name;
 			if (data) {
 				targetFolder.data = data;
@@ -81,7 +85,7 @@
 
 			toast.success($i18n.t('Folder updated successfully'));
 
-			const _folder = await loadFolderDetails(localStorage.token, targetFolder.id, true).catch(
+			const _folder = await loadFolderDetails(getAccessToken(), targetFolder.id, true).catch(
 				(error) => {
 					toast.error(`${error}`);
 					return null;
@@ -99,7 +103,7 @@
 		const targetFolder = folder;
 		if (!targetFolder) return;
 		const res = await deleteFolderById(
-			localStorage.token,
+			getAccessToken(),
 			targetFolder.id,
 			deleteFolderContents
 		).catch((error) => {
@@ -109,23 +113,24 @@
 
 		if (res) {
 			removeFolderState(targetFolder.id);
+			void refreshPins(getAccessToken());
 			toast.success($i18n.t('Folder deleted successfully'));
 			onDelete(targetFolder);
 		}
 	};
 
 	const markAllReadHandler = async () => {
-		const res = await markFolderChatsReadById(localStorage.token, folder.id).catch((error) => {
+		const res = await markFolderChatsReadById(getAccessToken(), folder.id).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
 		if (!res) return;
 
-		await refreshSidebar(localStorage.token);
+		await refreshSidebar(getAccessToken());
 	};
 
 	const exportHandler = async () => {
-		const chats = await getChatsByFolderId(localStorage.token, folder.id).catch((error) => {
+		const chats = await getChatsByFolderId(getAccessToken(), folder.id).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -147,7 +152,7 @@
 			return;
 		}
 
-		const res = await createNewFolder(localStorage.token, {
+		const res = await createNewFolder(getAccessToken(), {
 			name,
 			data,
 			meta,
@@ -166,9 +171,11 @@
 </script>
 
 {#snippet renderFolderActions()}
-	{#if folder && !readOnly}
+	{#if folder}
 		<div class="flex shrink-0 items-center">
 			<FolderMenu
+				folderId={folder.id}
+				{readOnly}
 				{onNewChat}
 				{onNewNote}
 				onEdit={() => {
@@ -233,6 +240,8 @@
 				NAME: folder.name
 			})}
 		</div>
+
+		{#if showDeleteConfirm}<FolderTaskCount folderId={folder.id} />{/if}
 
 		<div class="flex items-center gap-1.5">
 			<input

@@ -9,6 +9,9 @@
 	$: tickUnit = Math.max(1, 10 ** Math.floor(Math.log10(peak / 4)));
 	$: ceiling = Math.ceil(peak / 4 / tickUnit) * tickUnit * 4;
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
+	// Dynamic keys for i18next-parser.
+	// $i18n.t('session without recorded usage')
+	// $i18n.t('sessions without recorded usage')
 	$: number = new Intl.NumberFormat($i18n.language, {
 		notation: 'compact',
 		maximumFractionDigits: 1
@@ -79,7 +82,7 @@
 						>{range.label.replace('–<', '–')}</span
 					>{/each}
 			</div>
-			<p class="mt-3 text-[0.625rem] text-base-400 dark:text-base-500">
+			<p class="mt-3 text-[0.625rem] text-base-500 dark:text-base-400">
 				{$i18n.t('Select a range to filter sessions. Partial usage is included.')}
 				{#if overview.unrecorded_sessions}
 					{number.format(overview.unrecorded_sessions)}

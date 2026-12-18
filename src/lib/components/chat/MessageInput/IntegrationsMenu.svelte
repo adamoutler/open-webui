@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { resolveLocalizedResource, resolveLocalizedFunction } from '$lib/utils/localizedContent';
 	import { functions as localizedFunctions } from '$lib/stores';
 	import { getContext, onDestroy, onMount, tick } from 'svelte';
@@ -32,6 +33,7 @@
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import SearchInput from './InputMenu/SearchInput.svelte';
 	import Wrench from '$lib/components/icons/Wrench.svelte';
+	import { WEBUI_BASE_URL } from '$lib/constants';
 	import Cube from '$lib/components/icons/Cube.svelte';
 	import Sparkles from '$lib/components/icons/Sparkles.svelte';
 	import GlobeAlt from '$lib/components/icons/GlobeAlt.svelte';
@@ -50,13 +52,15 @@
 
 	const i18n = getContext('i18n') as any;
 	export let selectedMachineId: Readable<string | null>;
+	/** Off when Machine sits directly above, in the same group. */
+	export let divider = true;
 	export let machineSkills: Writable<any[]>;
 
 	type IntegrationItem = {
 		id: string;
 		name: string;
 		description?: string;
-		meta?: { description?: string };
+		meta?: { description?: string; profile_image_url?: string };
 		is_active?: boolean;
 		authenticated?: boolean;
 		has_user_valves?: boolean;
@@ -89,6 +93,7 @@
 	export let selectedVideoModelId = '';
 	export let showCodeInterpreterButton = false;
 	export let codeInterpreterEnabled = false;
+	export let showSkillsButton = true;
 
 	export let onShowValves: Function;
 	export let onWebSearchToggle: Function = () => {};
@@ -115,10 +120,7 @@
 	$: toolIds = Object.keys(tools ?? {});
 	$: toolGroups = [
 		[$i18n.t('Workspace'), toolIds.filter((id) => !id.startsWith('server:'))],
-		[
-			$i18n.t('Tool Servers'),
-			toolIds.filter((id) => id.startsWith('server:') && !isDeviceTool(id))
-		],
+		[$i18n.t('Connectors'), toolIds.filter((id) => id.startsWith('server:') && !isDeviceTool(id))],
 		[$i18n.t('Your devices'), toolIds.filter(isDeviceTool)]
 	].filter(([, ids]) => ids.length > 0);
 	$: skillIds = Object.keys(skills ?? {});
@@ -185,7 +187,7 @@
 	const loadImageModels = async () => {
 		if (!showImageGenerationButton) return;
 		if ($_imageModels === null) {
-			_imageModels.set(await getImageModels(localStorage.token).catch(() => []));
+			_imageModels.set(await getImageModels(getAccessToken()).catch(() => []));
 		}
 		// A pick the user can no longer use (removed or restricted by an admin) falls back to the default.
 		if (selectedImageModelId && !($_imageModels ?? []).some((m) => m.id === selectedImageModelId)) {
@@ -196,7 +198,7 @@
 	const loadVideoModels = async () => {
 		if (!showVideoGenerationButton) return;
 		if ($_videoModels === null) {
-			_videoModels.set(await getVideoModels(localStorage.token).catch(() => []));
+			_videoModels.set(await getVideoModels(getAccessToken()).catch(() => []));
 		}
 		// A pick the user can no longer use (removed or restricted by an admin) falls back to the default.
 		if (selectedVideoModelId && !($_videoModels ?? []).some((m) => m.id === selectedVideoModelId)) {
@@ -255,7 +257,7 @@
 	};
 
 	const getMachineSkillItems = async (): Promise<MachineSkill[]> => {
-		const target = resolveMachineTarget($selectedMachineId, $machines ?? [], localStorage.token, {
+		const target = resolveMachineTarget($selectedMachineId, $machines ?? [], getAccessToken(), {
 			chatId: $chatId || null,
 			modelId: selectedModels[0] ?? null
 		});
@@ -270,7 +272,7 @@
 		searchedToolQuery = query;
 
 		if ($_tools === null) {
-			await _tools.set(await getTools(localStorage.token));
+			await _tools.set(await getTools(getAccessToken()));
 		}
 		if (requestId !== toolRequestId) return;
 		setTools($_tools, q);
@@ -282,7 +284,7 @@
 		searchedSkillQuery = query;
 
 		if ($_skills === null) {
-			await _skills.set(await getSkills(localStorage.token));
+			await _skills.set(await getSkills(getAccessToken()));
 		}
 		if (requestId !== skillRequestId) return;
 		const machineItems = await getMachineSkillItems();
@@ -351,7 +353,9 @@
 </script>
 
 {#if tab === ''}
-	<div class="h-px mx-1 my-1 bg-base-100 dark:bg-base-800"></div>
+	{#if divider}
+		<div class="h-px mx-1 my-1 bg-base-100 dark:bg-base-800"></div>
+	{/if}
 	<div in:fly={{ x: -20, duration: 150 }}>
 		{#if tools}
 			{#if Object.keys(tools).length > 0}
@@ -367,7 +371,7 @@
 					<div class="flex items-center w-full justify-between">
 						<div class=" line-clamp-1">
 							{$i18n.t('Tools')}
-							<span class="ml-0.5 text-base-500">{Object.keys(tools).length}</span>
+							<span class="ms-0.5 text-base-500">{Object.keys(tools).length}</span>
 						</div>
 
 						<div class="flex shrink-0 items-center gap-2 text-base-500">
@@ -382,7 +386,7 @@
 				</button>
 			{/if}
 
-			{#if skills && Object.keys(skills).length > 0}
+			{#if showSkillsButton && skills && Object.keys(skills).length > 0}
 				<button
 					role="menuitem"
 					class="flex w-full justify-between gap-2 items-center h-[1.6875rem] px-2 text-[0.8125rem] font-normal cursor-pointer rounded-xl hover:bg-base-50/40 dark:hover:bg-base-800/40"
@@ -395,7 +399,7 @@
 					<div class="flex items-center w-full justify-between">
 						<div class=" line-clamp-1">
 							{$i18n.t('Skills')}
-							<span class="ml-0.5 text-base-500">{Object.keys(skills).length}</span>
+							<span class="ms-0.5 text-base-500">{Object.keys(skills).length}</span>
 						</div>
 
 						<div class="flex shrink-0 items-center gap-2 text-base-500">
@@ -439,7 +443,7 @@
 					>
 						<button
 							type="button"
-							class="flex-1 truncate text-left cursor-pointer focus-visible:outline-none!"
+							class="flex-1 truncate text-start cursor-pointer focus-visible:outline-none!"
 							role="menuitemcheckbox"
 							aria-checked={selectedFilterIds.includes(filter.id)}
 						>
@@ -508,7 +512,7 @@
 				>
 					<button
 						type="button"
-						class="flex-1 truncate text-left cursor-pointer focus-visible:outline-none!"
+						class="flex-1 truncate text-start cursor-pointer focus-visible:outline-none!"
 						role="menuitemcheckbox"
 						aria-checked={imageGenerationEnabled}
 					>
@@ -520,7 +524,7 @@
 							<div class=" truncate">
 								{$i18n.t('Image')}
 								{#if imageModelOptions.length > 1}
-									<span class="ml-0.5 text-xs text-base-500">
+									<span class="ms-0.5 text-xs text-base-500">
 										{selectedImageModel?.name ?? $i18n.t('Default')}
 									</span>
 								{/if}
@@ -563,7 +567,7 @@
 				>
 					<button
 						type="button"
-						class="flex-1 truncate text-left cursor-pointer focus-visible:outline-none!"
+						class="flex-1 truncate text-start cursor-pointer focus-visible:outline-none!"
 						role="menuitemcheckbox"
 						aria-checked={videoGenerationEnabled}
 					>
@@ -575,7 +579,7 @@
 							<div class=" truncate">
 								{$i18n.t('Video')}
 								{#if videoModelOptions.length > 1}
-									<span class="ml-0.5 text-xs text-base-500">
+									<span class="ms-0.5 text-xs text-base-500">
 										{selectedVideoModel?.name ?? $i18n.t('Default')}
 									</span>
 								{/if}
@@ -684,7 +688,7 @@
 				<div class="flex items-center w-full justify-between">
 					<div>
 						{$i18n.t('Tools')}
-						<span class="ml-0.5 text-base-500">{toolIds.length}</span>
+						<span class="ms-0.5 text-base-500">{toolIds.length}</span>
 					</div>
 				</div>
 			</button>
@@ -694,7 +698,7 @@
 					<button
 						type="button"
 						aria-label={$i18n.t('Settings')}
-						class="mr-1.5 p-0.5 rounded-md text-base-400 hover:text-base-600 dark:text-base-500 dark:hover:text-base-300 transition"
+						class="me-1.5 p-0.5 rounded-md text-base-400 hover:text-base-600 dark:text-base-500 dark:hover:text-base-300 transition"
 						on:click|stopPropagation={() => {
 							show = false;
 							showSettings.set('admin:integrations');
@@ -706,6 +710,15 @@
 			{/if}
 		</div>
 
+		<div class="sr-only" aria-live="polite" aria-atomic="true">
+			{#if toolQuery.trim() && toolQuery === searchedToolQuery && tools !== null}
+				{toolIds.length === 0
+					? $i18n.t('No tools found')
+					: toolIds.length === 1
+						? $i18n.t('1 item')
+						: $i18n.t('{{count}} items', { count: toolIds.length })}
+			{/if}
+		</div>
 		<SearchInput bind:value={toolQuery} placeholder={$i18n.t('Search tools')} />
 
 		<div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin">
@@ -733,7 +746,7 @@
 								{/if}
 								<button
 									type="button"
-									class="flex-1 truncate text-left cursor-pointer focus-visible:outline-none!"
+									class="flex-1 truncate text-start cursor-pointer focus-visible:outline-none!"
 									role={(tools?.[toolId]?.authenticated ?? true) ? 'menuitemcheckbox' : 'menuitem'}
 									aria-checked={(tools?.[toolId]?.authenticated ?? true)
 										? selectedToolIds.includes(toolId)
@@ -743,9 +756,20 @@
 										<Tooltip
 											content={resolveLocalizedResource(tools?.[toolId], $i18n.language, 'name')}
 											placement="top"
+											className="flex shrink-0"
 										>
 											<div class="shrink-0">
-												<Wrench />
+												{#if tools?.[toolId]?.meta?.profile_image_url}
+													<img
+														src={tools[toolId].meta.profile_image_url.startsWith('/')
+															? `${WEBUI_BASE_URL}${tools[toolId].meta.profile_image_url}`
+															: tools[toolId].meta.profile_image_url}
+														alt=""
+														class="size-4 rounded object-cover"
+													/>
+												{:else}
+													<Wrench />
+												{/if}
 											</div>
 										</Tooltip>
 										<Tooltip
@@ -755,6 +779,7 @@
 												'description'
 											)}
 											placement="top-start"
+											className="flex min-w-0"
 										>
 											<div class=" truncate">
 												{resolveLocalizedResource(tools?.[toolId], $i18n.language, 'name')}
@@ -779,11 +804,11 @@
 													const provider = `mcp:${serverId}`;
 
 													try {
-														await deleteOAuthSession(localStorage.token, provider);
+														await deleteOAuthSession(getAccessToken(), provider);
 														toast.success($i18n.t('OAuth session disconnected'));
 
 														// Refresh tools to update authenticated state
-														_tools.set(await getTools(localStorage.token));
+														_tools.set(await getTools(getAccessToken()));
 														selectedToolIds = selectedToolIds.filter((id) => id !== toolId);
 														await init();
 													} catch (err) {
@@ -844,11 +869,20 @@
 			<div class="flex items-center w-full justify-between">
 				<div>
 					{$i18n.t('Skills')}
-					<span class="ml-0.5 text-base-500">{skillIds.length}</span>
+					<span class="ms-0.5 text-base-500">{skillIds.length}</span>
 				</div>
 			</div>
 		</button>
 
+		<div class="sr-only" aria-live="polite" aria-atomic="true">
+			{#if skillQuery.trim() && skillQuery === searchedSkillQuery && skills !== null}
+				{skillIds.length === 0
+					? $i18n.t('No skills found')
+					: skillIds.length === 1
+						? $i18n.t('1 item')
+						: $i18n.t('{{count}} items', { count: skillIds.length })}
+			{/if}
+		</div>
 		<SearchInput bind:value={skillQuery} placeholder={$i18n.t('Search skills')} />
 
 		<div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin">
@@ -876,6 +910,7 @@
 										<Tooltip
 											content={resolveLocalizedResource(skills?.[skillId], $i18n.language, 'name')}
 											placement="top"
+											className="flex shrink-0"
 										>
 											<div class="shrink-0">
 												<Cube className="size-3.5" strokeWidth="1.75" />
@@ -888,6 +923,7 @@
 												'description'
 											)}
 											placement="top-start"
+											className="flex min-w-0"
 										>
 											<div class=" truncate">
 												{resolveLocalizedResource(skills?.[skillId], $i18n.language, 'name')}
@@ -921,11 +957,22 @@
 			<div class="flex items-center w-full justify-between">
 				<div>
 					{$i18n.t('Image model')}
-					<span class="ml-0.5 text-base-500">{imageModelOptions.length}</span>
+					<span class="ms-0.5 text-base-500">{imageModelOptions.length}</span>
 				</div>
 			</div>
 		</button>
 
+		<div class="sr-only" aria-live="polite" aria-atomic="true">
+			{#if imageModelQuery.trim()}
+				{imageModelGroups.reduce((n, [, models]) => n + models.length, 0) === 0
+					? $i18n.t('No image models found')
+					: imageModelGroups.reduce((n, [, models]) => n + models.length, 0) === 1
+						? $i18n.t('1 item')
+						: $i18n.t('{{count}} items', {
+								count: imageModelGroups.reduce((n, [, models]) => n + models.length, 0)
+							})}
+			{/if}
+		</div>
 		{#if imageModelOptions.length > 6}
 			<SearchInput bind:value={imageModelQuery} placeholder={$i18n.t('Search image models')} />
 		{/if}
@@ -1010,7 +1057,7 @@
 			<div class="flex items-center w-full justify-between">
 				<div>
 					{$i18n.t('Video model')}
-					<span class="ml-0.5 text-base-500">{videoModelOptions.length}</span>
+					<span class="ms-0.5 text-base-500">{videoModelOptions.length}</span>
 				</div>
 			</div>
 		</button>

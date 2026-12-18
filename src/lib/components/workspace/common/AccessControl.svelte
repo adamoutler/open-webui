@@ -1,9 +1,13 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, onMount } from 'svelte';
 
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
 	import { getGroups, getGroupById, getGroupInfoById } from '$lib/apis/groups';
+	import { getTeams, getTeamInfoById } from '$lib/apis/teams';
+	import { config, user } from '$lib/stores';
+	import TeamIcon from '$lib/components/teams/TeamIcon.svelte';
 	import { getUserInfoById } from '$lib/apis/users';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 	import Dropdown from '$lib/components/common/Dropdown.svelte';
@@ -22,7 +26,7 @@
 
 	type AccessGrant = {
 		id?: string;
-		principal_type: 'user' | 'group' | 'anyone';
+		principal_type: 'user' | 'group' | 'team' | 'anyone';
 		principal_id: string;
 		permission: 'read' | 'write';
 	};
@@ -47,10 +51,21 @@
 	export let shareOpen = false;
 	export let shareUsers = true;
 	export let allowGroups = true;
+	// Admin-configured resources (connections, tool servers, machines) are checked against groups only.
+	export let allowTeams = true;
 	export let defaultPermission: 'read' | 'write' = 'read';
 
 	let groups: any[] = [];
 	const resolvingGroupIds = new Set<string>();
+	let teams: any[] = [];
+	const resolvingTeamIds = new Set<string>();
+
+	// The legacy access_control shape has no place for teams, so teams need the grant list.
+	$: shareTeams =
+		allowTeams &&
+		accessControl === undefined &&
+		($config?.features?.enable_teams ?? false) &&
+		($user?.role === 'admin' || ($user?.permissions?.access_grants?.allow_teams ?? true));
 	let userById: Record<string, any> = {};
 	const resolvingUserIds = new Set<string>();
 
@@ -203,7 +218,7 @@
 		Array.isArray(grants) ? (grants as AccessGrant[]) : [];
 
 	const getPrincipalIdsByPermission = (
-		principalType: 'user' | 'group',
+		principalType: 'user' | 'group' | 'team',
 		permission: 'read' | 'write',
 		grants: AccessGrant[] | any = accessGrants
 	): string[] =>
@@ -218,7 +233,7 @@
 		);
 
 	const hasPrincipalGrant = (
-		principalType: 'user' | 'group' | 'anyone',
+		principalType: 'user' | 'group' | 'team' | 'anyone',
 		principalId: string,
 		permission: 'read' | 'write'
 	): boolean =>
@@ -288,7 +303,7 @@
 	};
 
 	const upsertPrincipalGrant = (
-		principalType: 'user' | 'group' | 'anyone',
+		principalType: 'user' | 'group' | 'team' | 'anyone',
 		principalId: string,
 		permission: 'read' | 'write',
 		grants: AccessGrant[]
@@ -314,7 +329,7 @@
 	};
 
 	const removePrincipalGrant = (
-		principalType: 'user' | 'group' | 'anyone',
+		principalType: 'user' | 'group' | 'team' | 'anyone',
 		principalId: string,
 		permission: 'read' | 'write',
 		grants: AccessGrant[]
@@ -328,7 +343,10 @@
 				)
 		);
 
-	const removePrincipal = (principalType: 'user' | 'group' | 'anyone', principalId: string) => {
+	const removePrincipal = (
+		principalType: 'user' | 'group' | 'team' | 'anyone',
+		principalId: string
+	) => {
 		let next = [...currentGrants()];
 		next = removePrincipalGrant(principalType, principalId, 'read', next);
 		next = removePrincipalGrant(principalType, principalId, 'write', next);
@@ -336,7 +354,7 @@
 	};
 
 	const togglePrincipalWrite = (
-		principalType: 'user' | 'group' | 'anyone',
+		principalType: 'user' | 'group' | 'team' | 'anyone',
 		principalId: string
 	) => {
 		let next = [...currentGrants()];
@@ -360,7 +378,7 @@
 
 		const fetched = await Promise.all(
 			pendingIds.map(async (id) => {
-				const user = await getUserInfoById(localStorage.token, id).catch((error) => {
+				const user = await getUserInfoById(getAccessToken(), id).catch((error) => {
 					console.error(error);
 					return null;
 				});
@@ -378,9 +396,23 @@
 		userById = nextUserById;
 	};
 
-	const handleAddAccess = ({ userIds, groupIds }: { userIds: string[]; groupIds: string[] }) => {
+	const handleAddAccess = ({
+		userIds,
+		groupIds,
+		teamIds = []
+	}: {
+		userIds: string[];
+		groupIds: string[];
+		teamIds?: string[];
+	}) => {
 		let next = [...currentGrants()];
 
+		for (const teamId of teamIds) {
+			if (defaultPermission === 'write') {
+				next = upsertPrincipalGrant('team', teamId, 'read', next);
+			}
+			next = upsertPrincipalGrant('team', teamId, defaultPermission, next);
+		}
 		for (const groupId of groupIds) {
 			if (defaultPermission === 'write') {
 				next = upsertPrincipalGrant('group', groupId, 'read', next);
@@ -410,7 +442,7 @@
 
 		const fetched = await Promise.all(
 			pendingIds.map(async (id) => {
-				const group = await getGroupInfoById(localStorage.token, id).catch((error) => {
+				const group = await getGroupInfoById(getAccessToken(), id).catch((error) => {
 					console.error(error);
 					return null;
 				});
@@ -429,6 +461,28 @@
 			resolvingGroupIds.delete(id);
 		}
 	};
+
+	const ensureTeamsByIds = async (teamIds: string[]) => {
+		const pendingIds = teamIds.filter(
+			(id) => !teams.find((team) => team.id === id) && !resolvingTeamIds.has(id)
+		);
+		if (!pendingIds.length) return;
+		pendingIds.forEach((id) => resolvingTeamIds.add(id));
+		const fetched = await Promise.all(
+			pendingIds.map((id) => getTeamInfoById(getAccessToken(), id).catch(() => null))
+		);
+		teams = [...teams, ...fetched.filter((team) => team && !teams.some((t) => t.id === team.id))];
+		pendingIds.forEach((id) => resolvingTeamIds.delete(id));
+	};
+
+	$: readTeamIds = getPrincipalIdsByPermission('team', 'read', accessGrants);
+	$: writeTeamIds = getPrincipalIdsByPermission('team', 'write', accessGrants);
+	$: if (readTeamIds.length > 0 || writeTeamIds.length > 0) {
+		void ensureTeamsByIds([...readTeamIds, ...writeTeamIds]);
+	}
+	$: accessTeams = Array.from(new Set([...readTeamIds, ...writeTeamIds]))
+		.map((id) => teams.find((team) => team.id === id) ?? { id, name: id })
+		.sort((a, b) => a.name.localeCompare(b.name));
 
 	$: if (readGroupIds.length > 0 || writeGroupIds.length > 0) {
 		void ensureGroupsByIds([...readGroupIds, ...writeGroupIds]);
@@ -482,7 +536,7 @@
 	}
 
 	onMount(async () => {
-		const res = await getGroups(localStorage.token, true).catch((error) => {
+		const res = await getGroups(getAccessToken(), true).catch((error) => {
 			console.error(error);
 			return [];
 		});
@@ -490,6 +544,11 @@
 		groups = [...groups, ...res].filter(
 			(g, index, self) => index === self.findIndex((t) => t.id === g.id)
 		);
+
+		if ($config?.features?.enable_teams) {
+			const mine = await getTeams(getAccessToken()).catch(() => []);
+			teams = [...mine, ...teams.filter((team) => !mine.some((t) => t.id === team.id))];
+		}
 	});
 </script>
 
@@ -497,6 +556,7 @@
 	bind:show={showAddAccessModal}
 	{shareUsers}
 	{allowGroups}
+	allowTeams={shareTeams}
 	{accessGrants}
 	onAdd={handleAddAccess}
 />
@@ -535,7 +595,7 @@
 							>
 								{#if option.value === 'private'}<LockClosed className="size-3.5" />
 								{:else}<GlobeAlt className="size-3.5" />{/if}
-								<span class="flex-1 text-left">{option.label}</span>
+								<span class="flex-1 text-start">{option.label}</span>
 								{#if visibility === option.value}<Check className="size-3.5 text-blue-500" />{/if}
 							</button>
 						{/each}
@@ -594,21 +654,27 @@
 
 		<!-- List -->
 		<div class="flex flex-col gap-1">
-			<!-- Groups -->
-			{#each accessGroups as group}
+			<!-- Teams, then groups -->
+			{#each [...accessTeams.map( (team) => ({ ...team, principalType: 'team' as const }) ), ...accessGroups.map( (group) => ({ ...group, principalType: 'group' as const }) )] as group (`${group.principalType}:${group.id}`)}
 				<div class="flex items-center gap-2 justify-between text-sm w-full transition pb-1">
 					<div class="flex items-center gap-2 min-w-0 flex-1">
-						<!-- Placeholder for group icon vs user icon -->
-						<div
-							class="size-5 rounded-full bg-base-100 dark:bg-base-850 flex items-center justify-center text-xs"
-						>
-							{group.name.charAt(0).toUpperCase()}
-						</div>
+						{#if group.principalType === 'team'}
+							<span
+								class="flex size-5 items-center justify-center rounded-full bg-base-100 text-base-500 dark:bg-base-850 dark:text-base-400"
+								><TeamIcon team={group} className="size-3" /></span
+							>
+						{:else}
+							<div
+								class="size-5 rounded-full bg-base-100 dark:bg-base-850 flex items-center justify-center text-xs"
+							>
+								{group.name.charAt(0).toUpperCase()}
+							</div>
+						{/if}
 
-						<div class="truncate text-sm flex items-center gap-2">
-							{group.name}
+						<div class="min-w-0 text-sm flex items-center gap-2">
+							<span class="truncate">{group.name}</span>
 							{#if group.member_count != null}
-								<span class="text-xs text-base-400 font-normal"
+								<span class="shrink-0 text-xs text-base-400 font-normal"
 									>{group.member_count} {$i18n.t('members')}</span
 								>
 							{/if}
@@ -619,14 +685,20 @@
 						{#if accessRoles.includes('write')}
 							<select
 								aria-label={$i18n.t('Access level')}
-								class="bg-transparent text-sm outline-none pr-5"
-								value={writeGroupIds.includes(group.id) ? 'write' : 'read'}
+								class="bg-transparent text-sm outline-none pe-5"
+								value={(group.principalType === 'team' ? writeTeamIds : writeGroupIds).includes(
+									group.id
+								)
+									? 'write'
+									: 'read'}
 								on:change={(e) => {
 									if (
 										((e.target as HTMLSelectElement).value === 'write') !==
-										writeGroupIds.includes(group.id)
+										(group.principalType === 'team' ? writeTeamIds : writeGroupIds).includes(
+											group.id
+										)
 									) {
-										togglePrincipalWrite('group', group.id);
+										togglePrincipalWrite(group.principalType, group.id);
 									}
 								}}
 							>
@@ -642,7 +714,7 @@
 							class="rounded-full py-1 transition hover:text-base-900 dark:hover:text-base-100 text-base-500 dark:text-base-400 px-0"
 							type="button"
 							on:click={() => {
-								removePrincipal('group', group.id);
+								removePrincipal(group.principalType, group.id);
 							}}
 						>
 							<XMark className="size-4" />
@@ -672,7 +744,7 @@
 							{#if accessRoles.includes('write')}
 								<select
 									aria-label={$i18n.t('Access level')}
-									class="bg-transparent text-sm outline-none pr-5"
+									class="bg-transparent text-sm outline-none pe-5"
 									value={writeUserIds.includes(user.id) ? 'write' : 'read'}
 									on:change={(e) => {
 										if (
@@ -705,7 +777,7 @@
 				{/each}
 			{/if}
 
-			{#if getVisibility(accessGrants ?? []) === 'private' && accessGroups.length === 0 && selectedUsers.length === 0}
+			{#if getVisibility(accessGrants ?? []) === 'private' && accessGroups.length === 0 && accessTeams.length === 0 && selectedUsers.length === 0}
 				<div class="text-xs text-base-500 text-center py-3">
 					{labels.empty ?? $i18n.t('No access grants. Private to you.')}
 				</div>

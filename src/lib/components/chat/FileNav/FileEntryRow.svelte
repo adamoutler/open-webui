@@ -526,20 +526,20 @@
 		{:else if viewMode === 'list' && entry.type === 'directory'}
 			<button
 				type="button"
-				class="mr-1.5 flex w-3 shrink-0 items-center self-stretch justify-center text-base-400 dark:text-base-600 hover:text-base-600 dark:hover:text-base-400"
-				style="margin-left: {rowIndent};"
+				class="me-1.5 flex w-3 shrink-0 items-center self-stretch justify-center text-base-400 dark:text-base-600 hover:text-base-600 dark:hover:text-base-400"
+				style="margin-inline-start: {rowIndent};"
 				on:click|stopPropagation={() => onToggleExpand(directoryPath)}
 				aria-label={expanded ? $i18n.t('Collapse') : $i18n.t('Expand')}
 			>
 				<Icon
 					name={expanded ? 'chevron-down' : 'chevron-right'}
-					size={12}
 					strokeWidth={1.5}
-					class={loadingChildren ? 'animate-pulse' : ''}
+					class="size-3 {loadingChildren ? 'animate-pulse' : ''}"
 				/>
 			</button>
 		{:else if viewMode === 'list'}
-			<span class="mr-1.5 w-3 shrink-0 self-stretch" style="margin-left: {rowIndent};"></span>
+			<span class="me-1.5 w-3 shrink-0 self-stretch" style="margin-inline-start: {rowIndent};"
+			></span>
 		{/if}
 
 		{#if selectionMode || selected}
@@ -548,14 +548,14 @@
 				role="checkbox"
 				aria-checked={selected}
 				aria-label={$i18n.t('Select {{name}}', { name: entry.name })}
-				class="mr-1.5 flex size-3 shrink-0 items-center justify-center rounded-[3px] border transition-colors {selected
+				class="me-1.5 flex size-3 shrink-0 items-center justify-center rounded-[3px] border transition-colors {selected
 					? 'bg-base-100 border-base-400 text-base-700 dark:bg-base-700 dark:border-base-500 dark:text-base-200'
 					: 'border-base-300 dark:border-base-600'} {viewMode === 'grid'
-					? 'absolute top-1.5 left-1.5 z-10 !mr-0'
+					? 'absolute top-1.5 start-1.5 z-10 !me-0'
 					: ''}"
 				on:click|stopPropagation={(event) => onSelect(entry, event, entryPath, rowIndex)}
 			>
-				{#if selected}<Icon name="check" size={8} strokeWidth={2} />{/if}
+				{#if selected}<Icon name="check" class="size-2" strokeWidth={2} />{/if}
 			</button>
 		{/if}
 
@@ -573,7 +573,7 @@
 						class="flex min-w-0 flex-1 items-center rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 {viewMode ===
 						'grid'
 							? 'h-24 flex-col gap-0.5 px-1 py-2 text-center'
-							: 'gap-1.5 py-1.5 pr-2 text-left'}"
+							: 'gap-1.5 py-1.5 pe-2 text-start'}"
 						title={viewMode === 'grid' || hoverDisabled ? entry.name : undefined}
 						aria-label={viewMode === 'grid' ? entry.name : undefined}
 						draggable={canMutate || (entry.type === 'file' && onDragStart !== null)}
@@ -627,13 +627,13 @@
 							{#if entry.type === 'directory'}
 								<Icon
 									name={expanded ? 'chevron-down' : 'chevron-right'}
-									size={12}
+									class="size-3"
 									strokeWidth={1.5}
 								/>
 							{:else}<span class="w-3 shrink-0"></span>{/if}
 						{/if}
 						{#if viewMode === 'list'}
-							<FileTypeIcon name={entry.name} type={entry.type} size={14} />
+							<FileTypeIcon name={entry.name} type={entry.type} />
 						{:else}
 							{#key JSON.stringify( [target?.baseUrl, target?.key, machineSessionId, entryPath, entry.modified, entry.size] )}
 								<FileGridIcon {entry} path={entryPath} {target} itemCount={folderItemCount} />
@@ -652,6 +652,7 @@
 									? 'w-full flex-none text-center ring-1 ring-blue-500 rounded'
 									: ''}"
 								on:keydown={(e) => {
+									if (e.isComposing || e.keyCode === 229) return;
 									if (e.key === 'Enter') {
 										e.preventDefault();
 										submitRename();
@@ -697,8 +698,8 @@
 									{/key}
 								{/if}
 								{#if !writable && variant !== 'workspace'}
-									<span title={$i18n.t('Read-only')} aria-label={$i18n.t('Read-only')}
-										><Icon name="lock" size={10} strokeWidth={1.5} /></span
+									<span title={$i18n.t('Read-only')} role="img" aria-label={$i18n.t('Read-only')}
+										><Icon name="lock" class="size-2.5" strokeWidth={1.5} /></span
 									>
 								{/if}
 							</span>
@@ -746,7 +747,7 @@
 				type="button"
 				class="shrink-0 flex {($settings?.highContrastMode ?? false)
 					? 'h-6 w-6'
-					: 'h-5 w-5'} items-center justify-center mr-1 rounded transition
+					: 'h-5 w-5'} items-center justify-center me-1 rounded transition
 					text-base-400 hover:text-base-600 dark:text-base-500 dark:hover:text-base-400
 					hover:bg-base-50/40 dark:hover:bg-base-0/4 {viewMode === 'grid'
 					? 'absolute left-[calc(50%_+_16px)] -top-[3px] !m-0 !h-6 !w-6 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 max-md:opacity-100'
@@ -754,7 +755,7 @@
 				style:opacity={viewMode === 'grid' && menuOpen ? 1 : undefined}
 				aria-label={$i18n.t('More')}
 			>
-				<Icon name="three-dots" size={12} strokeWidth={1.4} />
+				<Icon name="three-dots" class="size-3" strokeWidth={1.4} />
 			</button>
 
 			<div slot="content">
@@ -770,7 +771,7 @@
 								onNewFolder?.(directoryPath);
 							}}
 						>
-							<Icon name="folder-plus" size={14} strokeWidth={1.5} />
+							<Icon name="folder-plus" class="size-3.5" strokeWidth={1.5} />
 							<div class="flex items-center">{$i18n.t('New Folder')}</div>
 						</button>
 					{/if}
@@ -785,7 +786,7 @@
 								onNewFile?.(directoryPath);
 							}}
 						>
-							<Icon name="file-plus" size={14} strokeWidth={1.5} />
+							<Icon name="file-plus" class="size-3.5" strokeWidth={1.5} />
 							<div class="flex items-center">{$i18n.t('New File')}</div>
 						</button>
 					{/if}
@@ -805,7 +806,7 @@
 							{#if entry.type === 'directory'}
 								<FolderOpen className="size-3.5 shrink-0" />
 							{:else}
-								<Icon name="eye" size={14} strokeWidth={1.5} />
+								<Icon name="eye" class="size-3.5" strokeWidth={1.5} />
 							{/if}
 							<div class="flex items-center">
 								{entry.type === 'directory' ? $i18n.t('Open Folder') : $i18n.t('Open')}
@@ -821,7 +822,7 @@
 								onSelectForComparison?.();
 							}}
 						>
-							<Icon name="page" size={14} strokeWidth={1.5} /><span
+							<Icon name="page" class="size-3.5" strokeWidth={1.5} /><span
 								>{$i18n.t('Select for Compare')}</span
 							>
 						</button>
@@ -835,7 +836,7 @@
 									onCompareWithSelected?.();
 								}}
 							>
-								<Icon name="split-horizontal" size={14} strokeWidth={1.5} /><span
+								<Icon name="split-horizontal" class="size-3.5" strokeWidth={1.5} /><span
 									>{$i18n.t('Compare with Selected')}</span
 								>
 							</button>
@@ -854,7 +855,7 @@
 							>
 								<Icon
 									name={expanded ? 'chevron-down' : 'chevron-right'}
-									size={14}
+									class="size-3.5"
 									strokeWidth={1.5}
 								/>
 								<div class="flex items-center">
@@ -872,7 +873,7 @@
 								onDownload(entryPath);
 							}}
 						>
-							<Icon name="download-tray" size={14} strokeWidth={1.5} />
+							<Icon name="download-tray" class="size-3.5" strokeWidth={1.5} />
 							<div class="flex items-center">{$i18n.t('Download')}</div>
 						</button>
 					{/if}
@@ -888,7 +889,7 @@
 							}
 						}}
 					>
-						<Icon name="copy" size={14} strokeWidth={1.5} />
+						<Icon name="copy" class="size-3.5" strokeWidth={1.5} />
 						<div class="flex items-center">{$i18n.t('Copy Path')}</div>
 					</button>
 
@@ -903,7 +904,7 @@
 							startRename();
 						}}
 					>
-						<Icon name="pencil" size={14} strokeWidth={1.5} />
+						<Icon name="pencil" class="size-3.5" strokeWidth={1.5} />
 						<div class="flex items-center">{$i18n.t('Rename')}</div>
 					</button>
 
@@ -918,7 +919,7 @@
 							onDelete(entryPath.replace(/\/$/, ''), entry.name);
 						}}
 					>
-						<Icon name="trash" size={14} strokeWidth={1.5} />
+						<Icon name="trash" class="size-3.5" strokeWidth={1.5} />
 						<div class="flex items-center">{$i18n.t('Delete')}</div>
 					</button>
 				</DropdownMenu>

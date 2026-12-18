@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext } from '$lib/utils/page';
 	const { goto } = getPageContext();
 
@@ -78,13 +79,13 @@
 			if (sourceImages.length > 0) {
 				console.log('Calling imageEdits with', sourceImages.length, 'images');
 				result = await imageEdits(
-					localStorage.token,
+					getAccessToken(),
 					sourceImages.length === 1 ? sourceImages[0] : sourceImages,
 					prompt
 				);
 			} else {
 				console.log('Calling imageGenerations');
-				result = await imageGenerations(localStorage.token, prompt);
+				result = await imageGenerations(getAccessToken(), prompt);
 			}
 
 			console.log('Result:', result);
@@ -189,7 +190,7 @@
 									<div class="relative flex items-center">
 										<img src={image} alt="" class="size-10 rounded-xl object-cover" />
 									</div>
-									<div class=" absolute -top-1 -right-1">
+									<div class=" absolute -top-1 -end-1">
 										<button
 											class=" bg-base-0 text-base-1000 border border-base-0 rounded-full hover-reveal transition"
 											type="button"

@@ -1,6 +1,7 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
-	import { getContext, onMount } from 'svelte';
+	import { getContext } from 'svelte';
 	const i18n = getContext('i18n');
 
 	import { getChannelPinnedMessages, pinMessage } from '$lib/apis/channels';
@@ -28,7 +29,7 @@
 
 		loading = true;
 		try {
-			const res = await getChannelPinnedMessages(localStorage.token, channel.id, page).catch(
+			const res = await getChannelPinnedMessages(getAccessToken(), channel.id, page).catch(
 				(error) => {
 					toast.error(`${error}`);
 					return null;
@@ -60,10 +61,6 @@
 	$: if (show) {
 		init();
 	}
-
-	onMount(() => {
-		init();
-	});
 </script>
 
 {#if channel}
@@ -114,7 +111,7 @@
 													onPin(message.id, !message.is_pinned);
 
 													const updatedMessage = await pinMessage(
-														localStorage.token,
+														getAccessToken(),
 														message.channel_id,
 														message.id,
 														!message.is_pinned

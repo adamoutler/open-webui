@@ -125,8 +125,7 @@
 				class="flex items-center gap-1 px-1 text-base-500"
 				><Icon
 					name={mode === 'split' ? 'split-horizontal' : 'list'}
-					size={13}
-					class="shrink-0"
+					class="size-3.25 shrink-0"
 				/>{mode === 'split' ? $i18n.t('Split') : $i18n.t('Unified')}<ChevronDown
 					className="size-3"
 				/></button
@@ -147,9 +146,8 @@
 							}}
 							><Icon
 								name={option === 'split' ? 'split-horizontal' : 'list'}
-								size={13}
-								class="shrink-0 text-base-500"
-							/><span class="flex-1 text-left"
+								class="size-3.25 shrink-0 text-base-500"
+							/><span class="flex-1 text-start"
 								>{option === 'split' ? $i18n.t('Split') : $i18n.t('Unified')}</span
 							>{#if mode === option}<Check className="size-3" />{/if}</button
 						>{/each}
@@ -195,7 +193,7 @@
 			<div class="border-b border-base-100 dark:border-base-0/5">
 				{#if showFileHeaders}<button
 						type="button"
-						class="flex w-full items-center gap-2 px-3 py-2 text-left"
+						class="flex w-full items-center gap-2 px-3 py-2 text-start"
 						aria-expanded={selectedPath === file.path}
 						aria-controls={`version-diff-file-${index}`}
 						on:click={() => selectFile(file.path)}
@@ -224,7 +222,7 @@
 							<div class="px-3 py-3 text-base-500" role="alert">
 								{results[file.path].error}<button
 									type="button"
-									class="ml-2 underline"
+									class="ms-2 underline"
 									on:click={() => loadFile(file.path)}>{$i18n.t('Retry')}</button
 								>
 							</div>

@@ -2,9 +2,10 @@ import asyncio
 import hmac
 import json
 import logging
+import time
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
@@ -20,6 +21,7 @@ from open_webui.models.automations import (
     Automations,
     hide_webhook_token,
 )
+from open_webui.models.chat_messages import ChatMessage
 from open_webui.models.users import UserResponse, Users
 from open_webui.models.access_grants import AccessGrantResponse, AccessGrants, has_public_write_access_grant
 from open_webui.models.channels import Channels
@@ -29,19 +31,23 @@ from open_webui.models.groups import Groups
 from open_webui.utils.access_control.automations import can_manage_automation, has_automation_access
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.access_control import has_permission, validate_access_grants
-from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.auth import get_admin_user, get_verified_user, is_verified_user
 from open_webui.utils.agents.discovery import get_models as get_agent_models
 from open_webui.utils.automations import (
     execute_automation,
+    get_automation_tools,
     rrule_interval_seconds,
     schedule_next_run,
     schedule_next_runs,
+    localize_rrule,
     validate_rrule,
     validate_automation_machine,
 )
+from open_webui.utils.misc import get_content_from_message
 from open_webui.utils.prompt_variables import PromptVariableError, fill_variables
 from open_webui.utils.rate_limit import RateLimiter
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -73,6 +79,8 @@ async def check_automations_permission(request, user):
 
 
 async def can_use_automation_webhooks(user) -> bool:
+    if not is_verified_user(user):
+        return False
     config = await Config.get_many('automations.enable', 'automations.webhooks.enable', 'user.permissions')
     if not config.get('automations.enable') or not config.get('automations.webhooks.enable'):
         return False
@@ -80,15 +88,34 @@ async def can_use_automation_webhooks(user) -> bool:
 
 
 async def check_automation_triggers(form_data: AutomationForm, user, db, is_create: bool = False):
-    data = form_data.data
-    if data.webhook and not await can_use_automation_webhooks(user):
+    webhooks = [t for t in form_data.data.triggers if t.type == 'webhook']
+    if len(webhooks) > 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='An automation has at most one webhook.')
+    if webhooks and not await can_use_automation_webhooks(user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.UNAUTHORIZED)
-    if data.rrule:
+    for trigger in form_data.data.triggers:
+        if trigger.type == 'schedule':
+            trigger.rrule = localize_rrule(trigger.rrule, user.timezone)
+    schedules = [t.rrule for t in form_data.data.triggers if t.type == 'schedule']
+    for rrule in schedules:
         try:
-            await validate_rrule(data.rrule, tz=user.timezone)
+            await validate_rrule(rrule, tz=user.timezone)
         except ValueError as e:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-    await check_automation_limits(None, user, data.rrule or None, db, is_create=is_create)
+    for i, rrule in enumerate(schedules or [None]):
+        await check_automation_limits(None, user, rrule, db, is_create=is_create and i == 0)
+
+
+def check_automation_expiry(expires_at: Optional[int], next_run_at: Optional[int]):
+    """An expiry must be ahead, and not before the first scheduled run."""
+    if expires_at is None:
+        return
+    if expires_at <= time.time_ns():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='The expiry time is in the past.')
+    if next_run_at and next_run_at > expires_at:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail='The automation expires before it first runs.'
+        )
 
 
 def check_automation_access(automation, user):
@@ -161,7 +188,7 @@ async def check_automation_folder_access(folder_id: Optional[str], user, db: Asy
 
 
 async def check_automation_channel_access(form_data: AutomationForm, user, db: AsyncSession):
-    target = form_data.data.target
+    target = form_data.data.action.target
     if not target or target.type != 'channel':
         return
 
@@ -210,9 +237,17 @@ async def enrich_automation(automation: AutomationModel, db: AsyncSession, viewe
     )
     return AutomationResponse(
         # The webhook URL starts runs as the owner, so only the owner sees its token.
-        **{**automation.model_dump(), 'data': automation.data if is_owner else hide_webhook_token(automation.data)},
+        **{
+            **automation.model_dump(),
+            'data': automation.data if is_owner else hide_webhook_token(automation.data),
+            'is_active': automation.is_active and not (owner and owner.archived_at),
+        },
         last_run=last_run,
-        next_runs=await schedule_next_runs(automation.data, tz=owner.timezone if owner else None),
+        next_runs=[
+            run
+            for run in await schedule_next_runs(automation.data, tz=owner.timezone if owner else None)
+            if not automation.expires_at or run < automation.expires_at
+        ],
         user=UserResponse(**owner.model_dump()) if owner else None,
         write_access=await has_automation_access(viewer, automation, 'write', db=db),
         access_grants=[AccessGrantResponse.from_grant(g) for g in grants] if grants is not None else None,
@@ -230,10 +265,14 @@ async def get_automation_items(
     folder_id: Optional[str] = None,
     page: Optional[int] = 1,
     view: Literal['all', 'mine', 'shared'] = 'all',
+    owner_ids: list[str] = Query(default=[]),
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     await check_automations_permission(request, user)
+    if len(owner_ids) > 50:
+        raise HTTPException(status_code=422, detail='Too many filters')
+
     limit = PAGE_ITEM_COUNT
     page = max(1, page)
     skip = (page - 1) * limit
@@ -248,6 +287,7 @@ async def get_automation_items(
         limit=limit,
         view=view,
         group_ids=group_ids,
+        owner_ids=owner_ids,
         db=db,
     )
 
@@ -255,10 +295,9 @@ async def get_automation_items(
     ids = [item.id for item in result.items]
     latest_runs = await AutomationRuns.get_latest_batch(ids, db=db) if ids else {}
     shared = [item for item in result.items if item.user_id != user.id]
-    owners = {
-        u.id: UserResponse(**u.model_dump())
-        for u in await Users.get_users_by_user_ids(list({item.user_id for item in result.items}), db=db)
-    }
+    users = await Users.get_users_by_user_ids(list({item.user_id for item in result.items}), db=db)
+    owners = {u.id: UserResponse(**u.model_dump()) for u in users}
+    archived_owner_ids = {u.id for u in users if u.archived_at}
     writable = (
         {item.id for item in shared}
         if user.role == 'admin'
@@ -277,13 +316,30 @@ async def get_automation_items(
         is_owner = item.user_id == user.id
         items.append(
             AutomationResponse(
-                **{**item.model_dump(), 'data': item.data if is_owner else hide_webhook_token(item.data)},
+                **{
+                    **item.model_dump(),
+                    'data': item.data if is_owner else hide_webhook_token(item.data),
+                    'is_active': item.is_active and item.user_id not in archived_owner_ids,
+                },
                 last_run=latest_runs.get(item.id),
                 user=owners.get(item.user_id),
-                write_access=is_owner or item.id in writable,
+                write_access=item.user_id not in archived_owner_ids and (is_owner or item.id in writable),
             )
         )
     return {'items': items, 'total': result.total}
+
+
+@router.get('/owners', response_model=list[dict])
+async def get_automation_owners(
+    request: Request,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Who owns the automations the list shows, you first, for its owner filter."""
+    await check_automations_permission(request, user)
+    group_ids = [group.id for group in await Groups.get_groups_by_member_id(user.id, db=db, include_inherited=True)]
+    owners = await Automations.get_owners(user.id, group_ids, db=db)
+    return sorted(owners, key=lambda owner: owner['id'] != user.id)
 
 
 @router.get('/models')
@@ -308,7 +364,7 @@ async def get_automation_models(
             automation = None
     metadata = {'machine_id': machine_id}
     if automation:
-        metadata.update(model_id=automation.data.get('model_id'), automation_id=automation.id)
+        metadata.update(model_id=automation.data['action']['model_id'], automation_id=automation.id)
     return await get_agent_models(request, user, metadata, cwd=cwd)
 
 
@@ -325,15 +381,23 @@ async def create_new_automation(
     await check_automations_permission(request, user)
     await check_automation_folder_access(form_data.folder_id, user, db)
     await check_automation_channel_access(form_data, user, db)
-    await validate_automation_machine(request, user, form_data.data.model_dump())
+    action = form_data.data.action
+    await validate_automation_machine(request, user, action.model_dump())
     # The first run creates the ongoing chat or thread; a form can't point at one.
-    if form_data.data.target:
-        form_data.data.target.chat_id = None
-        form_data.data.target.thread_id = None
+    if action.target:
+        action.target.chat_id = None
+        action.target.thread_id = None
+    if action.type == 'code':
+        # Saving code the owner wrote approves the tools it calls.
+        try:
+            action.tools = await get_automation_tools(action.code, None, [], request, user)
+        except (ValueError, SyntaxError) as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     await check_automation_triggers(form_data, user, db, is_create=True)
 
     tz = user.timezone
     next_run_at = await schedule_next_run(form_data.data.model_dump(), tz=tz)
+    check_automation_expiry(form_data.expires_at, next_run_at)
     automation = await Automations.insert(user.id, form_data, next_run_at, db=db)
     response = await enrich_automation(automation, db, viewer=user)
     await publish_event(
@@ -377,26 +441,48 @@ async def update_automation_by_id(
     if automation.user_id == user.id:
         await check_automation_folder_access(form_data.folder_id, user, db)
         await check_automation_channel_access(form_data, user, db)
-        await validate_automation_machine(request, user, form_data.data.model_dump(), id)
+        action = form_data.data.action
+        await validate_automation_machine(request, user, action.model_dump(), id)
+        if action.type == 'code':
+            # Saving code the owner wrote approves the tools it calls.
+            try:
+                action.tools = await get_automation_tools(
+                    action.code, None, automation.data['action'].get('tools', []), request, user
+                )
+            except (ValueError, SyntaxError) as e:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
         await check_automation_triggers(form_data, user, db)
     else:
         # Runs use the owner's account, so others only change when it runs: the name,
-        # the schedule and whether it's on. Everything else stays as the owner set it.
+        # the schedules and whether it's on. Everything else stays as the owner set it.
+        schedules = [t for t in form_data.data.triggers if t.type == 'schedule']
         form_data = AutomationForm(
             name=form_data.name,
             folder_id=automation.folder_id,
-            data=AutomationData(**{**automation.data, 'rrule': form_data.data.rrule}),
+            data=AutomationData(
+                triggers=[*schedules, *(t for t in automation.data['triggers'] if t['type'] == 'webhook')],
+                action=automation.data['action'],
+            ),
             meta=automation.meta,
             is_active=form_data.is_active,
+            expires_at=automation.expires_at,
         )
-        if form_data.data.rrule:
+        owner_tz = await get_owner_timezone(automation, user)
+        for schedule in schedules:
+            schedule.rrule = localize_rrule(schedule.rrule, owner_tz)
             try:
-                await validate_rrule(form_data.data.rrule, tz=await get_owner_timezone(automation, user))
+                await validate_rrule(schedule.rrule, tz=owner_tz)
             except ValueError as e:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-        await check_automation_limits(None, user, form_data.data.rrule or None, db)
+            await check_automation_limits(None, user, schedule.rrule, db)
 
+    # Browsers round nanosecond timestamps, so an expiry within a millisecond of the stored one is unchanged.
+    if form_data.expires_at and automation.expires_at and abs(form_data.expires_at - automation.expires_at) < 1_000_000:
+        form_data.expires_at = automation.expires_at
     next_run_at = await schedule_next_run(form_data.data.model_dump(), tz=await get_owner_timezone(automation, user))
+    # An unchanged expiry, even a passed one, doesn't block other edits.
+    if form_data.expires_at != automation.expires_at:
+        check_automation_expiry(form_data.expires_at, next_run_at)
     updated = await Automations.update_by_id(id, form_data, next_run_at, db=db)
     response = await enrich_automation(updated, db, viewer=user)
     await publish_event(
@@ -444,8 +530,11 @@ class AutomationRunForm(BaseModel):
 
 
 def check_variables(automation: AutomationModel, variables: Optional[dict]):
+    action = automation.data['action']
+    if action['type'] != 'prompt':
+        return
     try:
-        fill_variables(automation.data['prompt'], variables)
+        fill_variables(action['prompt'], variables)
     except PromptVariableError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
@@ -524,7 +613,7 @@ async def read_hook_variables(request: Request) -> dict:
 async def trigger_automation_webhook(request: Request, id: str, token: str):
     """Public: the token in the URL is the credential."""
     automation = await Automations.get_by_id(id)
-    webhook = (automation.data.get('webhook') or {}) if automation else {}
+    webhook = next((t for t in automation.data['triggers'] if t['type'] == 'webhook'), {}) if automation else {}
     config = await Config.get_many('automations.enable', 'automations.webhooks.enable')
     if (
         not automation
@@ -542,13 +631,15 @@ async def trigger_automation_webhook(request: Request, id: str, token: str):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     if not automation.is_active:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Automation is paused')
+    if automation.expires_at and time.time_ns() > automation.expires_at:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Automation has expired')
     if await hook_limiter.is_limited(getattr(request.app.state, 'redis', None), f'automation-hook:{id}'):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS)
 
     variables = await read_hook_variables(request)
     check_variables(automation, variables)
     automation = await Automations.update_last_run_at(automation.id)
-    asyncio.create_task(execute_automation(request.app, automation, variables))
+    asyncio.create_task(execute_automation(request.app, automation, variables, trigger='webhook'))
     await publish_event(
         request,
         EVENTS.AUTOMATION_RUN_STARTED,
@@ -627,6 +718,45 @@ async def update_automation_access_by_id(
     return await enrich_automation(automation, db, viewer=user)
 
 
+# Get Automation Result
+
+
+@router.get('/{id}/result')
+async def get_automation_result(
+    request: Request,
+    id: str,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """The last run and what it answered, for the owner: the chat it ran in is theirs alone."""
+    await check_automations_permission(request, user)
+    automation = await Automations.get_by_id(id, db=db)
+    if not automation or automation.user_id != user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+
+    run = await AutomationRuns.get_latest(id, db=db)
+    reply = None
+    if run and run.status == 'success' and run.chat_id:
+        # A run keeps its chat, not its reply: the last one there before the run was recorded.
+        reply = await db.scalar(
+            select(ChatMessage)
+            .where(
+                ChatMessage.chat_id == run.chat_id,
+                ChatMessage.role == 'assistant',
+                ChatMessage.created_at <= run.created_at // 1_000_000_000,
+            )
+            .order_by(ChatMessage.created_at.desc())
+            .limit(1)
+        )
+    return {
+        'name': automation.name,
+        'status': run.status if run else None,
+        'chat_id': run.chat_id if run else None,
+        'created_at': run.created_at // 1_000_000_000 if run else None,
+        'content': get_content_from_message({'content': reply.content, 'output': reply.output}) if reply else None,
+    }
+
+
 # Get Automation Runs
 
 
@@ -637,12 +767,16 @@ async def get_automation_runs(
     skip: int = 0,
     limit: int = 50,
     direction: Literal['asc', 'desc'] = 'desc',
+    query: Optional[str] = None,
+    status: Optional[Literal['success', 'error']] = None,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     await check_automations_permission(request, user)
     await get_accessible_automation(id, user, 'read', db)
-    return await AutomationRuns.get_by_automation(id, skip=skip, limit=limit, direction=direction, db=db)
+    return await AutomationRuns.get_by_automation(
+        id, skip=skip, limit=limit, direction=direction, query=query, status=status, db=db
+    )
 
 
 @router.get('/{id}/runs/{run_id}', response_model=AutomationRunModel)

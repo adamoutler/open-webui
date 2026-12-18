@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext, onTabLeave } from '$lib/utils/page';
 	const { goto } = getPageContext();
 
@@ -138,9 +139,10 @@
 			showDiscard = true;
 		} else action();
 	};
-	onTabLeave(() => !dirty || loading || window.confirm($i18n.t('Discard unsaved changes?')));
+	const canLeave = () => !dirty || loading || window.confirm($i18n.t('Discard unsaved changes?'));
+	onTabLeave(canLeave);
 	beforeNavigate(({ cancel }) => {
-		if (dirty && !loading && !window.confirm($i18n.t('Discard unsaved changes?'))) cancel();
+		if (!canLeave()) cancel();
 	});
 
 	const validateCommandString = (value: string) => /^[a-zA-Z0-9_-]+$/.test(value);
@@ -155,7 +157,7 @@
 		historyError = false;
 		const page = reset ? 0 : historyPage;
 		try {
-			const entries = await getPromptHistory(localStorage.token, prompt.id, page);
+			const entries = await getPromptHistory(getAccessToken(), prompt.id, page);
 			history = reset ? entries : [...history, ...entries];
 			historyHasMore = entries.length === 20;
 			historyPage = page + 1;
@@ -164,7 +166,7 @@
 					history.find((entry) => entry.id === prompt.version_id) ||
 					(productionEntry?.id === prompt.version_id
 						? productionEntry
-						: await getPromptHistoryEntry(localStorage.token, prompt.id, prompt.version_id));
+						: await getPromptHistoryEntry(getAccessToken(), prompt.id, prompt.version_id));
 			}
 		} catch (error) {
 			historyError = true;
@@ -202,7 +204,7 @@
 		const toId = prompt.version_id;
 		comparing = true;
 		try {
-			const result = await getPromptDiff(localStorage.token, prompt.id, fromId, toId);
+			const result = await getPromptDiff(getAccessToken(), prompt.id, fromId, toId);
 			if (selectedVersionId !== fromId || prompt.version_id !== toId || editingHistory) return;
 			const before = result.from_snapshot as Record<string, unknown>;
 			const after = result.to_snapshot as Record<string, unknown>;
@@ -290,7 +292,7 @@
 		try {
 			await metadataSave;
 			const result = await setProductionPromptVersion(
-				localStorage.token,
+				getAccessToken(),
 				prompt.id,
 				selectedHistoryEntry.id
 			);
@@ -311,7 +313,7 @@
 		if (disabled || loading || historyId === prompt.version_id) return;
 		loading = true;
 		try {
-			await deletePromptHistoryVersion(localStorage.token, prompt.id, historyId);
+			await deletePromptHistoryVersion(getAccessToken(), prompt.id, historyId);
 			if (selectedHistoryEntry?.id === historyId) selectVersion();
 			await loadHistory(true);
 			toast.success($i18n.t('Version deleted'));
@@ -335,6 +337,7 @@
 		if (debounceTimer) clearTimeout(debounceTimer);
 		debounceTimer = setTimeout(() => {
 			metadataSave = metadataSave.then(async () => {
+				if (!name.trim()) return;
 				if (!validateCommandString(command)) {
 					toast.error(
 						$i18n.t('Only alphanumeric characters and hyphens are allowed in the command string.')
@@ -347,7 +350,7 @@
 					savedTags = tags;
 				try {
 					const result = await updatePromptMetadata(
-						localStorage.token,
+						getAccessToken(),
 						prompt.id,
 						savedName,
 						savedCommand,
@@ -379,7 +382,7 @@
 		ready = true;
 		if (edit) await loadHistory(true);
 		try {
-			const result = await getPromptTags(localStorage.token);
+			const result = await getPromptTags(getAccessToken());
 			suggestionTags = (result || []).map((tag: string) => ({ name: tag }));
 		} catch (error) {
 			console.error('Failed to load prompt tags:', error);
@@ -409,7 +412,7 @@
 	onChange={async () => {
 		if (edit && prompt?.id) {
 			try {
-				const saved = await updatePromptAccessGrants(localStorage.token, prompt.id, accessGrants);
+				const saved = await updatePromptAccessGrants(getAccessToken(), prompt.id, accessGrants);
 				savedAccessGrants = structuredClone(saved.access_grants);
 				toast.success($i18n.t('Saved'));
 			} catch (error) {
@@ -467,7 +470,7 @@
 					<ChevronLeft className="size-3" strokeWidth="2" />{$i18n.t('Back')}
 				</button>
 			{/if}
-			<div class="flex shrink-0 items-center gap-1 pr-0.5">
+			<div class="flex shrink-0 items-center gap-1 pe-0.5">
 				{#if edit && prompt?.id}<CommentsDropdown
 						bind:view={comments}
 						deepLink={!modal}
@@ -577,13 +580,12 @@
 					onClose={() => (historyDiff = null)}
 				/>
 			{:else}
-				<div class="flex shrink-0 items-center gap-1 px-2.5 py-1.5 text-xs">
-					<div class="min-w-0 flex-1">
+				<div class="flex shrink-0 flex-wrap items-center justify-end gap-1 px-2.5 py-1.5 text-xs">
+					<div class="min-w-0 flex-auto">
 						{#if edit}
 							<Dropdown bind:show={showHistory} align="start">
 								<button
 									type="button"
-									aria-label={$i18n.t('History')}
 									class="flex max-w-full items-center gap-2 py-0.5 text-base-500 hover:text-base-900 dark:hover:text-base-100"
 									disabled={loading}
 								>
@@ -591,7 +593,9 @@
 										>{historical
 											? selectedHistoryEntry.commit_message || selectedVersionId.slice(0, 7)
 											: $i18n.t('Live')}{editingHistory ? ` · ${$i18n.t('Editing')}` : ''}</span
-									><ChevronDown className="size-3 shrink-0" />
+									>{' '}<span class="sr-only">{$i18n.t('History')}</span><ChevronDown
+										className="size-3 shrink-0"
+									/>
 								</button>
 								<div slot="content">
 									<DropdownMenu className="w-72 max-w-[calc(100vw-2rem)] max-h-80 overflow-y-auto">
@@ -693,13 +697,13 @@
 						selectedHistoryEntry.created_at
 					)}</span
 				>
-				{#if !editingHistory}<div class="ml-auto flex flex-wrap justify-end gap-2">
+				{#if !editingHistory}<div class="ms-auto flex flex-wrap justify-end gap-2">
 						<button
 							type="button"
 							class="flex h-7 items-center rounded-lg bg-base-100 px-2.5 text-xs text-base-700 disabled:opacity-60 dark:bg-base-850 dark:text-base-200"
 							disabled={comparing || !!historyDiff}
 							on:click={compareToCurrent}
-							>{#if comparing}<Spinner className="mr-1.5 size-3" />{/if}{$i18n.t(
+							>{#if comparing}<Spinner className="me-1.5 size-3" />{/if}{$i18n.t(
 								'Compare to current'
 							)}</button
 						>
@@ -727,7 +731,7 @@
 						aria-label={$i18n.t('Commit Message')}
 						bind:value={commitMessage}
 					/>{:else}<div class="flex-1"></div>{/if}
-				<div class="ml-auto flex shrink-0 items-center gap-3">
+				<div class="ms-auto flex shrink-0 items-center gap-3">
 					{#if historical}<label
 							class="flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs text-base-500"
 							><input

@@ -51,7 +51,8 @@
 	export let editCodeBlock = true;
 	export let topPadding = false;
 	export let onInsertToNote: ((content: string) => void) | null = null;
-	export let onOpenArtifacts: ((code?: string) => void) | null = null;
+	export let onOpenPreview: ((code?: string) => void) | null = null;
+	export let onOpenPath: ((path: string, modelId?: string) => void) | null = null;
 
 	// Shown at the top of the reply to it.
 	$: shownInReply =
@@ -103,6 +104,7 @@
 
 <div
 	role="listitem"
+	aria-live={messageId === history.currentId ? 'polite' : undefined}
 	class="flex flex-col justify-between px-3.5 mb-3 w-full {($settings?.widescreenMode ?? null)
 		? 'max-w-full'
 		: 'max-w-[58rem]'} mx-auto rounded-lg group message-listitem"
@@ -169,7 +171,8 @@
 				{editCodeBlock}
 				{topPadding}
 				{onInsertToNote}
-				{onOpenArtifacts}
+				{onOpenPreview}
+				{onOpenPath}
 				{writeAccess}
 			/>
 		{:else}
@@ -202,7 +205,8 @@
 					{editCodeBlock}
 					{topPadding}
 					{onInsertToNote}
-					{onOpenArtifacts}
+					{onOpenPreview}
+					{onOpenPath}
 					{writeAccess}
 				/>
 			{/key}

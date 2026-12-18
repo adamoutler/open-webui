@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query
 from open_webui.internal.db import get_async_session, strip_nul_from_json
-from open_webui.models.access_grants import AccessGrant, AccessGrants
+from open_webui.models.access_grants import AccessGrant, AccessGrants, team_principal
 from open_webui.models.channels import ChannelMember, Channels
 from open_webui.models.chat_messages import ChatMessage
 from open_webui.models.chats import Chat, chat_message_list, chat_search_content_query
@@ -14,7 +14,8 @@ from open_webui.models.config import Config
 from open_webui.models.folders import Folder, Folders
 from open_webui.models.groups import Groups
 from open_webui.models.messages import Message
-from open_webui.models.notes import Note, PinnedNote, matching_page
+from open_webui.models.notes import Note, matching_page
+from open_webui.models.pins import ResourcePin
 from open_webui.models.shared_chats import SharedChat
 from open_webui.models.tags import resource_tag_filter
 from open_webui.models.users import User
@@ -137,6 +138,7 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
     principal = or_(
         and_(AccessGrant.principal_type == 'user', AccessGrant.principal_id == user.id),
         and_(AccessGrant.principal_type == 'group', AccessGrant.principal_id.in_(groups)),
+        team_principal(user.id),
     )
 
     def granted(resource, resource_id, public=False):
@@ -327,7 +329,15 @@ async def search_workspace(  # noqa: C901 — keep permission scoping and source
             )
 
     if 'note' in enabled and kind in ('all', 'note') and not scope.startswith('channel:') and not chat_filtered:
-        pinned = select(PinnedNote.id).where(PinnedNote.note_id == Note.id, PinnedNote.user_id == user.id).exists()
+        pinned = (
+            select(ResourcePin.id)
+            .where(
+                ResourcePin.resource_type == 'note',
+                ResourcePin.resource_id == Note.id,
+                ResourcePin.user_id == user.id,
+            )
+            .exists()
+        )
         note_shared = (
             select(AccessGrant.id)
             .where(

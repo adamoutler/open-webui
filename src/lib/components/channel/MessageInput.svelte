@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import MessageComposerShell from '$lib/components/common/MessageComposerShell.svelte';
 	import { toast } from 'svelte-sonner';
 	import { v4 as uuidv4 } from 'uuid';
@@ -183,7 +184,7 @@
 			text = text.replaceAll('{{USER_LOCATION}}', String(location));
 		}
 
-		const sessionUser = await getSessionUser(localStorage.token);
+		const sessionUser = await getSessionUser(getAccessToken());
 
 		if (text.includes('{{USER_NAME}}')) {
 			const name = sessionUser?.name || 'User';
@@ -280,7 +281,7 @@
 
 		if (chatInput) {
 			chatInputElement.replaceVariables(variables);
-			chatInputElement.focus();
+			if (!$mobile) chatInputElement.focus();
 		}
 	};
 
@@ -293,7 +294,7 @@
 			}
 
 			chatInputElement?.setText(text);
-			chatInputElement?.focus();
+			if (!$mobile) chatInputElement?.focus();
 
 			if (text !== '') {
 				text = await inputVariableHandler(text);
@@ -345,7 +346,7 @@
 
 		await tick();
 		if (chatInput) {
-			chatInput.focus();
+			if (!$mobile) chatInput.focus();
 			chatInput.dispatchEvent(new Event('input'));
 
 			const words = extractCurlyBraceWords(prompt);
@@ -453,8 +454,8 @@
 
 			// If user/settings want compression, pick their preferred size.
 			if (settingsCompression) {
-				width = settings?.imageCompressionSize?.width ?? null;
-				height = settings?.imageCompressionSize?.height ?? null;
+				width = settings?.imageCompressionSize?.width || null;
+				height = settings?.imageCompressionSize?.height || null;
 			}
 
 			// Apply config limits as an upper bound if any
@@ -471,7 +472,8 @@
 			}
 			return imageUrl;
 		};
-		const imageFile = isHeicImage(file) ? await convertHeicToJpeg(file) : file;
+		const imageFile = isHeicImage(file) ? await convertHeicToJpeg(file).catch(() => null) : file;
+		if (!imageFile) throw new Error($i18n.t('Failed to read file'));
 		const imageUrl = await new Promise<string>((resolve, reject) => {
 			const reader = new FileReader();
 			reader.onload = () => resolve(reader.result as string);
@@ -524,7 +526,7 @@
 					: {})
 			};
 
-			const uploadedFile = await uploadFile(localStorage.token, file, metadata, process);
+			const uploadedFile = await uploadFile(getAccessToken(), file, metadata, process);
 
 			if (uploadedFile) {
 				console.info('File upload completed:', {
@@ -538,7 +540,8 @@
 					toast.warning(uploadedFile.error);
 				}
 
-				fileItem.status = 'uploaded';
+				fileItem.status = uploadedFile.error ? 'error' : 'uploaded';
+				fileItem.error = uploadedFile.error ?? '';
 				fileItem.file = uploadedFile;
 				fileItem.id = uploadedFile.id;
 				fileItem.collection_name =
@@ -627,7 +630,7 @@
 		files = entry.files;
 		replyToMessage = entry.reply_to_message;
 		chatInputElement?.setText(content);
-		chatInputElement?.focus();
+		if (!$mobile) chatInputElement?.focus();
 	};
 
 	const deleteQueuedMessage = (messageId: string) => {
@@ -645,7 +648,7 @@
 			const state = editor.state;
 			try {
 				const candidates = await getChannelMentionCandidates(
-					localStorage.token,
+					getAccessToken(),
 					channel.id,
 					getMentionUserQueries(state.doc),
 					{
@@ -692,6 +695,13 @@
 		files = [];
 		replyToMessage = null;
 		chatInputElement?.setText('');
+		if (
+			$mobile &&
+			document.activeElement instanceof HTMLElement &&
+			inputRoot?.querySelector<HTMLElement>(`[id="${inputId}"]`)?.contains(document.activeElement)
+		) {
+			document.activeElement.blur();
+		}
 
 		if (queued) {
 			channelRequestQueues.update((q) => ({
@@ -725,7 +735,7 @@
 		}
 
 		await tick();
-		if (!isDestroyed && targetQueueKey === queueKey)
+		if (!$mobile && !isDestroyed && targetQueueKey === queueKey)
 			chatInputElement?.focus({ preventScroll: true });
 	};
 
@@ -841,7 +851,7 @@
 		loaded = true;
 
 		window.setTimeout(() => {
-			if (chatInputElement) {
+			if (chatInputElement && !$mobile) {
 				chatInputElement.focus();
 			}
 		}, 100);
@@ -912,13 +922,13 @@
 	<div bind:this={inputRoot} data-composer-id={inputId} class="bg-transparent">
 		<div class="max-w-full mx-auto inset-x-0 relative">
 			<div
-				class="absolute top-0 left-0 right-0 mx-auto inset-x-0 bg-transparent flex justify-center"
+				class="absolute top-0 start-0 end-0 mx-auto inset-x-0 bg-transparent flex justify-center"
 			>
 				<div class="flex flex-col px-3 w-full">
 					<div class="relative">
 						{#if scrollEnd === false}
 							<div
-								class=" absolute -top-12 left-0 right-0 flex justify-center z-30 pointer-events-none"
+								class=" absolute -top-12 start-0 end-0 flex justify-center z-30 pointer-events-none"
 							>
 								<button
 									aria-label={$i18n.t('Scroll to bottom')}
@@ -975,7 +985,7 @@
 
 							await tick();
 
-							if (chatInputElement) {
+							if (!$mobile && chatInputElement) {
 								chatInputElement.focus();
 							}
 						}}
@@ -988,7 +998,7 @@
 
 							await tick();
 
-							if (chatInputElement) {
+							if (!$mobile && chatInputElement) {
 								chatInputElement.focus();
 							}
 						}}
@@ -1022,7 +1032,7 @@
 						{/if}
 						<MessageComposerShell id="message-input-container">
 							{#if replyToMessage !== null}
-								<div class="px-3 pt-2 text-left w-full flex flex-col z-10">
+								<div class="px-3 pt-2 text-start w-full flex flex-col z-10">
 									<div class="flex items-center justify-between w-full">
 										<div
 											class="min-w-0 flex items-center gap-2 text-xs text-base-500 dark:text-base-400"
@@ -1067,7 +1077,7 @@
 														imageClassName=" size-10 rounded-xl object-cover"
 													/>
 												</div>
-												<div class=" absolute -top-1 -right-1">
+												<div class=" absolute -top-1 -end-1">
 													<button
 														class=" bg-base-0 text-base-1000 border border-base-0 rounded-full hover-reveal transition"
 														type="button"
@@ -1075,6 +1085,7 @@
 														on:click={() => {
 															files.splice(fileIdx, 1);
 															files = files;
+															if (!$mobile) chatInputElement?.focus();
 														}}
 													>
 														<svg
@@ -1103,6 +1114,7 @@
 												on:dismiss={() => {
 													files.splice(fileIdx, 1);
 													files = files;
+													if (!$mobile) chatInputElement?.focus();
 												}}
 												on:click={() => {
 													console.log(file);
@@ -1247,7 +1259,7 @@
 							</div>
 
 							<div class="flex items-center justify-between gap-2 mt-0.5 mb-2 mx-0.5 max-w-full">
-								<div class="ml-1 flex items-center flex-1 min-w-0">
+								<div class="ms-1 flex items-center flex-1 min-w-0">
 									<slot name="menu">
 										{#if acceptFiles}
 											<InputMenu
@@ -1269,38 +1281,15 @@
 									</slot>
 								</div>
 
-								<div class="mr-1 flex items-center gap-1 shrink-0">
+								<div class="me-1 flex items-center gap-1 shrink-0">
 									{#if content === ''}
 										<Tooltip content={$i18n.t('Record voice')}>
 											<button
 												id="voice-input-button"
-												class=" text-base-600 dark:text-base-300 hover:text-base-700 dark:hover:text-base-200 transition rounded-full p-1.5 self-center mr-0.5"
+												class=" text-base-600 dark:text-base-300 hover:text-base-700 dark:hover:text-base-200 transition rounded-full p-1.5 self-center me-0.5"
 												type="button"
-												on:click={async () => {
-													try {
-														let stream = await navigator.mediaDevices
-															.getUserMedia({ audio: true })
-															.catch(function (err) {
-																toast.error(
-																	$i18n.t(
-																		`Permission denied when accessing microphone: {{error}}`,
-																		{
-																			error: err
-																		}
-																	)
-																);
-																return null;
-															});
-
-														if (stream) {
-															recording = true;
-															const tracks = stream.getTracks();
-															tracks.forEach((track) => track.stop());
-														}
-														stream = null;
-													} catch {
-														toast.error($i18n.t('Permission denied when accessing microphone'));
-													}
+												on:click={() => {
+													recording = true;
 												}}
 												aria-label={$i18n.t('Voice Input')}
 											>

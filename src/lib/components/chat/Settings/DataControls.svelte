@@ -1,9 +1,10 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { canManageChats } from '$lib/utils/settings-access';
 	import fileSaver from 'file-saver';
 	const { saveAs } = fileSaver;
 
-	import { user, visibleControls } from '$lib/stores';
+	import { chatId, user, visibleControls } from '$lib/stores';
 	import { refreshSidebar } from '$lib/stores/chatList';
 
 	import { archiveAllChats, deleteAllChats, getAllChats, importChats } from '$lib/apis/chats';
@@ -38,7 +39,15 @@
 
 		let reader = new FileReader();
 		reader.onload = (event) => {
-			let chats = JSON.parse(event.target.result);
+			let chats;
+			try {
+				chats = JSON.parse(event.target.result);
+				if (chats?.chat) chats = [chats];
+				if (!Array.isArray(chats)) throw new Error('Expected a chat or a list of chats');
+			} catch {
+				toast.error($i18n.t('Invalid file format.'));
+				return;
+			}
 			console.log(chats);
 			if (getImportOrigin(chats) == 'openai') {
 				try {
@@ -57,7 +66,7 @@
 
 	const importChatsHandler = async (_chats) => {
 		const res = await importChats(
-			localStorage.token,
+			getAccessToken(),
 			_chats.map((chat) => {
 				if (chat.chat) {
 					return {
@@ -82,39 +91,42 @@
 					};
 				}
 			})
-		);
+		).catch((error) => {
+			toast.error(`${error}`);
+		});
 		if (res) {
 			toast.success(`Successfully imported ${res.length} chats.`);
 		}
 
-		await refreshSidebar(localStorage.token);
+		await refreshSidebar(getAccessToken());
 	};
 
 	const exportChats = async () => {
-		let blob = new Blob([JSON.stringify(await getAllChats(localStorage.token))], {
+		let blob = new Blob([JSON.stringify(await getAllChats(getAccessToken()))], {
 			type: 'application/json'
 		});
 		saveAs(blob, `chat-export-${Date.now()}.json`);
 	};
 
 	const archiveAllChatsHandler = async () => {
-		await goto('/');
-		const success = await archiveAllChats(localStorage.token).catch((error) => {
+		// Move the page under settings off the removed chat, keeping settings open.
+		if ($chatId) await goto('/', { replaceState: true, state: { settings: true } });
+		const success = await archiveAllChats(getAccessToken()).catch((error) => {
 			toast.error(`${error}`);
 		});
 		if (!success) return;
 
-		await refreshSidebar(localStorage.token);
+		await refreshSidebar(getAccessToken());
 	};
 
 	const deleteAllChatsHandler = async () => {
-		await goto('/');
-		const success = await deleteAllChats(localStorage.token).catch((error) => {
+		if ($chatId) await goto('/', { replaceState: true, state: { settings: true } });
+		const success = await deleteAllChats(getAccessToken()).catch((error) => {
 			toast.error(`${error}`);
 		});
 		if (!success) return;
 
-		await refreshSidebar(localStorage.token);
+		await refreshSidebar(getAccessToken());
 	};
 </script>
 
@@ -142,11 +154,7 @@
 />
 
 <div id="tab-data-controls" class="flex flex-col h-full text-sm">
-	<h2 class="text-sm font-medium text-base-900 dark:text-base-0 mb-4">
-		{$i18n.t('settings.personal.dataControls.title')}
-	</h2>
-
-	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pr-1.5">
+	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pe-1.5">
 		<input
 			id="chat-import-input"
 			bind:this={chatImportInputElement}

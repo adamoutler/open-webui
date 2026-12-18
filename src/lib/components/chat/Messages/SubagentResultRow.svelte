@@ -31,16 +31,16 @@
 
 	const label = (status: string) =>
 		({
-			completed: $i18n.t('Sub-agent finished'),
-			interrupted: $i18n.t('Sub-agent stopped')
-		})[status] ?? $i18n.t('Sub-agent failed');
+			completed: $i18n.t('Subagent finished'),
+			interrupted: $i18n.t('Subagent stopped')
+		})[status] ?? $i18n.t('Subagent failed');
 </script>
 
 <div class="w-full min-w-0 text-[0.90625rem]">
 	{#each reports as report, index}
 		<button
 			type="button"
-			class="group flex max-w-full min-w-0 items-center gap-1.5 py-0.5 text-left text-base-500 transition hover:text-base-700 dark:hover:text-base-300"
+			class="group flex max-w-full min-w-0 items-center gap-1.5 py-0.5 text-start text-base-500 transition hover:text-base-700 dark:hover:text-base-300"
 			aria-expanded={!!expanded[index]}
 			on:click={() => (expanded[index] = !expanded[index])}
 		>
@@ -55,7 +55,7 @@
 		</button>
 		{#if expanded[index]}
 			<div
-				class="my-1 border-l border-base-100 pl-2.5 text-base-500 dark:border-base-800 dark:text-base-400"
+				class="my-1 border-s border-base-100 ps-2.5 text-base-500 dark:border-base-800 dark:text-base-400"
 			>
 				<div class="markdown-prose-xs max-w-none break-words">
 					<Markdown

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	export let modelId: string | null = null;
 	export let target: MachineTarget | null | undefined = undefined;
 	import { resolveMachineTarget } from '$lib/apis/machines';
@@ -83,6 +84,8 @@
 	const treeContentsCache = new Map<string, [string, FileEntry[]][]>();
 
 	const i18n = getContext<Readable<I18n>>('i18n');
+	// Dynamic keys for i18next-parser.
+	// $i18n.t('Editor')
 	// Keep the error fallback discoverable by the i18n extractor.
 	// t('Unknown error')
 
@@ -144,6 +147,9 @@
 	export let initialFile: { path: string; page?: number | null } | null = null;
 	export let initialDirectory: string | null = null;
 	export let onSelectDirectory: ((path: string) => void) | null = null;
+	// Rows are costly to draw.
+	let seen = false;
+	$: if (active) seen = true;
 	let showCloneRepository = false;
 	let gitAvailable = false;
 	let cloneSupportVersion = 0;
@@ -193,7 +199,7 @@
 			computePosition(reference, node, {
 				strategy: 'fixed',
 				placement: anchor instanceof Range ? 'bottom-start' : 'bottom-end',
-				middleware: [offset(6), flip(), shift({ padding: 8 })]
+				middleware: [offset(6), flip({ padding: 8 }), shift({ padding: 8, crossAxis: true })]
 			}).then(({ x, y }) => {
 				node.style.left = `${x}px`;
 				node.style.top = `${y}px`;
@@ -428,27 +434,8 @@
 		setTimeout(() => (opener?.isConnected ? opener : containerEl)?.focus(), 0);
 	};
 
-	const onHandleMouseDown = (e: MouseEvent) => {
-		e.preventDefault();
-		isDraggingHandle = true;
-		const startY = e.clientY;
-		const startHeight = terminalHeight;
-
-		const onMouseMove = (ev: MouseEvent) => {
-			const delta = startY - ev.clientY;
-			const maxH = containerEl ? containerEl.clientHeight - 100 : 500;
-			terminalHeight = Math.max(80, Math.min(maxH, startHeight + delta));
-		};
-
-		const onMouseUp = () => {
-			isDraggingHandle = false;
-			window.removeEventListener('mousemove', onMouseMove);
-			window.removeEventListener('mouseup', onMouseUp);
-		};
-
-		window.addEventListener('mousemove', onMouseMove);
-		window.addEventListener('mouseup', onMouseUp);
-	};
+	let resizeY = 0;
+	let resizeHeight = 0;
 
 	// Directory state
 	let currentPath = savedPath;
@@ -569,8 +556,10 @@
 			sortAsc = !sortAsc;
 		} else {
 			sortBy = mode;
-			sortAsc = true;
+			sortAsc = mode !== 'date' && mode !== 'created';
 		}
+		localStorage.setItem('fileNav:sortBy', sortBy);
+		localStorage.setItem('fileNav:sortAsc', String(sortAsc));
 		void refreshBrowser();
 	};
 
@@ -852,7 +841,7 @@
 		return resolveMachineTarget(
 			effectiveMachineId ?? systemMachine?.id ?? null,
 			$machines ?? [],
-			localStorage.token,
+			getAccessToken(),
 			{ chatId: chatId, modelId: modelId }
 		);
 	};
@@ -1572,6 +1561,40 @@
 		} as BrowserRow);
 	};
 
+	// The path bar cannot tell a file from a folder
+	const goToPath = async (path: string) => {
+		const machine = selectedMachine;
+		const generation = loadGeneration;
+		const selector = effectiveMachineId,
+			session = chatId;
+		const filePath = path.replace(/\/$/, '');
+		const fileName = filePath.split('/').pop();
+		const parentPath = parentDirectoryPath(filePath);
+		const listing =
+			machine && !onSelectDirectory && isInsideFileRoot(parentPath)
+				? await listFiles(machine, parentPath)
+				: null;
+		if (generation !== loadGeneration || selector !== effectiveMachineId || session !== chatId)
+			return;
+		const entry = listing?.entries.find(
+			(item) => item.type === 'file' && cleanEntryName(item.name) === fileName
+		);
+		if (entry) {
+			await openEntry({
+				...entry,
+				name: fileName,
+				fullPath: filePath,
+				parentPath,
+				depth: 0,
+				rowIndex: -1
+			} as BrowserRow);
+		} else if (initialFile && onBrowseDirectory) {
+			onBrowseDirectory(path);
+		} else {
+			await loadDir(path);
+		}
+	};
+
 	const openContentMatch = async (match: MachineFileMatch, contentMatch: MachineContentMatch) => {
 		await openFileMatch(match);
 		fileSearchTarget = {
@@ -1589,7 +1612,7 @@
 		if (!machine || downloading) return;
 
 		downloading = true;
-		const toastId = toast.loading($i18n.t('Preparing download...'));
+		const toastId = toast.loading($i18n.t('Preparing download...'), { duration: Infinity });
 		try {
 			// Directories end with '/', downloaded as a ZIP archive
 			const isDir = path.endsWith('/');
@@ -2151,7 +2174,7 @@
 		}
 
 		downloading = true;
-		const toastId = toast.loading($i18n.t('Preparing download...'));
+		const toastId = toast.loading($i18n.t('Preparing download...'), { duration: Infinity });
 		try {
 			// Archive everything into a single ZIP
 			const result = await archiveFromMachine(machine, paths);
@@ -2204,6 +2227,8 @@
 		document.addEventListener('spreadsheetselection', captureSelection);
 		showHidden = localStorage.getItem('fileNav:showHidden') === 'true';
 		viewMode = localStorage.getItem('fileNav:viewMode') === 'grid' ? 'grid' : 'list';
+		sortBy = (localStorage.getItem('fileNav:sortBy') as SortMode) ?? 'name';
+		sortAsc = localStorage.getItem('fileNav:sortAsc') !== 'false';
 		const machine = getMachine();
 
 		let handledDisplayFile = false;
@@ -2417,6 +2442,7 @@
 <svelte:window
 	on:keydown={(event) => {
 		if (!active) return;
+		if (event.isComposing || event.keyCode === 229) return;
 		if (event.key === 'Escape' && fileAsk) {
 			fileAsk = null;
 		} else handleKeydown(event);
@@ -2459,24 +2485,14 @@
 	<div class="hidden"></div>
 {:else if machineChatContextPending}
 	<div class="flex-1 flex flex-col items-center justify-center p-6 text-center">
-		<Icon
-			name="terminal"
-			size={24}
-			strokeWidth={1.4}
-			class="text-base-300 dark:text-base-600 mb-2"
-		/>
+		<Icon name="terminal" strokeWidth={1.4} class="size-6 text-base-300 dark:text-base-600 mb-2" />
 		<div class="text-xs text-base-500 dark:text-base-400">
 			{$i18n.t('Start the chat to use this machine.')}
 		</div>
 	</div>
 {:else if !selectedMachine}
 	<div class="flex-1 flex flex-col items-center justify-center p-6 text-center">
-		<Icon
-			name="terminal"
-			size={24}
-			strokeWidth={1.4}
-			class="text-base-300 dark:text-base-600 mb-2"
-		/>
+		<Icon name="terminal" strokeWidth={1.4} class="size-6 text-base-300 dark:text-base-600 mb-2" />
 		<div class="text-xs text-base-500 dark:text-base-400 mb-1">
 			{$i18n.t('No machine configured.')}
 		</div>
@@ -2507,7 +2523,7 @@
 				<div
 					class="absolute left-1/2 top-1/2 flex max-w-[calc(100%-1rem)] -translate-x-1/2 -translate-y-1/2 items-center gap-1.5 rounded-lg bg-base-0/95 px-2.5 py-1.5 text-xs text-base-600 shadow-sm ring-1 ring-base-1000/5 dark:bg-base-850/95 dark:text-base-300 dark:ring-base-0/10"
 				>
-					<Icon name="upload-tray" size={14} strokeWidth={1.5} />
+					<Icon name="upload-tray" class="size-3.5" strokeWidth={1.5} />
 					<span class="truncate">{$i18n.t('Drop to upload')}</span>
 				</div>
 			</div>
@@ -2539,6 +2555,7 @@
 			onGoBack={goBack}
 			onGoForward={goForward}
 			onNavigate={initialFile && onBrowseDirectory ? onBrowseDirectory : loadDir}
+			onGoToPath={goToPath}
 			listFolders={async (path) => {
 				const machine = selectedMachine;
 				const entries =
@@ -2582,7 +2599,7 @@
 								showRaw = mode.raw;
 							}}
 						>
-							<Icon name={mode.icon} size={11} strokeWidth={1.4} />
+							<Icon name={mode.icon} class="size-2.75" strokeWidth={1.4} />
 						</button>
 					</Tooltip>
 				{/each}
@@ -2594,7 +2611,7 @@
 								class="shrink-0 flex h-5 w-5 items-center justify-center rounded transition-colors duration-100 text-base-500 dark:text-base-400 hover:text-base-800 dark:hover:text-base-200"
 								aria-label={$i18n.t('Outline')}
 							>
-								<Icon name="list" size={11} strokeWidth={1.4} />
+								<Icon name="list" class="size-2.75" strokeWidth={1.4} />
 							</button>
 						</Tooltip>
 
@@ -2634,9 +2651,9 @@
 						aria-label={showRaw ? $i18n.t('Preview') : $i18n.t('Source')}
 					>
 						{#if showRaw}
-							<Icon name="eye" size={11} strokeWidth={1.4} />
+							<Icon name="eye" class="size-2.75" strokeWidth={1.4} />
 						{:else}
-							<Icon name="code" size={11} strokeWidth={1.4} />
+							<Icon name="code" class="size-2.75" strokeWidth={1.4} />
 						{/if}
 					</button>
 				</Tooltip>
@@ -2652,7 +2669,7 @@
 						}}
 						aria-label={$i18n.t('Copy')}
 					>
-						<Icon name="copy" size={11} strokeWidth={1.4} />
+						<Icon name="copy" class="size-2.75" strokeWidth={1.4} />
 					</button>
 				</Tooltip>
 			{/if}
@@ -2662,7 +2679,7 @@
 					on:click={() => selectedFile && downloadFile(selectedFile)}
 					aria-label={$i18n.t('Download')}
 				>
-					<Icon name="download" size={11} strokeWidth={1.4} />
+					<Icon name="download" class="size-2.75" strokeWidth={1.4} />
 				</button>
 			</Tooltip>
 
@@ -2678,7 +2695,7 @@
 						{#if saving}
 							<Spinner className="size-3.5" />
 						{:else}
-							<Icon name="check" size={11} strokeWidth={1.7} />
+							<Icon name="check" class="size-2.75" strokeWidth={1.7} />
 						{/if}
 					</button>
 				</Tooltip>
@@ -2697,7 +2714,7 @@
 							{#if saving}
 								<Spinner className="size-3.5" />
 							{:else}
-								<Icon name="check" size={11} strokeWidth={1.7} />
+								<Icon name="check" class="size-2.75" strokeWidth={1.7} />
 							{/if}
 						</button>
 					</Tooltip>
@@ -2715,7 +2732,7 @@
 							{#if saving}
 								<Spinner className="size-3.5" />
 							{:else}
-								<Icon name="check" size={11} strokeWidth={1.7} />
+								<Icon name="check" class="size-2.75" strokeWidth={1.7} />
 							{/if}
 						</button>
 					</Tooltip>
@@ -2731,7 +2748,7 @@
 							{#if saving}
 								<Spinner className="size-3.5" />
 							{:else}
-								<Icon name="check" size={11} strokeWidth={1.7} />
+								<Icon name="check" class="size-2.75" strokeWidth={1.7} />
 							{/if}
 						</button>
 					</Tooltip>
@@ -2743,7 +2760,7 @@
 			<div
 				class="flex h-8 shrink-0 items-center gap-1.5 border-b border-base-200/40 px-3 dark:border-base-850/20"
 			>
-				<Icon name="search" size={13} strokeWidth={1.5} class="shrink-0 text-base-400" />
+				<Icon name="search" strokeWidth={1.5} class="size-3.25 shrink-0 text-base-400" />
 				<input
 					bind:this={searchInput}
 					type="text"
@@ -2752,6 +2769,7 @@
 					aria-label={$i18n.t('Search files and contents')}
 					bind:value={searchQuery}
 					on:keydown={(event) => {
+						if (event.isComposing || event.keyCode === 229) return;
 						if (event.key === 'Escape') {
 							event.preventDefault();
 							event.stopPropagation();
@@ -2762,10 +2780,13 @@
 				{#if searchQuery}
 					<button
 						class="flex shrink-0 items-center text-base-400 transition hover:text-base-600 dark:hover:text-base-300"
-						on:click={() => (searchQuery = '')}
+						on:click={() => {
+							searchQuery = '';
+							searchInput?.focus();
+						}}
 						aria-label={$i18n.t('Clear search')}
 					>
-						<Icon name="xmark" size={11} strokeWidth={1.5} />
+						<Icon name="xmark" class="size-2.75" strokeWidth={1.5} />
 					</button>
 				{/if}
 			</div>
@@ -2782,7 +2803,7 @@
 					type="button"
 					class="shrink-0 hover:text-base-900 dark:hover:text-base-0"
 					aria-label={$i18n.t('Clear comparison selection')}
-					on:click={() => (pinnedComparison = null)}><Icon name="xmark" size={12} /></button
+					on:click={() => (pinnedComparison = null)}><Icon name="xmark" class="size-3" /></button
 				>
 			</div>
 		{/if}
@@ -2811,7 +2832,7 @@
 			class="flex-1 overflow-y-auto min-h-0 min-w-0"
 			style:padding-bottom={listPadding}
 			on:scroll|capture={() => {
-				fileAsk = null;
+				if (!usingFileAsk) fileAsk = null;
 			}}
 			on:click={(e) => {
 				closeDirectoryMenu();
@@ -2926,14 +2947,14 @@
 							</div>
 							{#each filenameMatches as match (match.path)}
 								<button
-									class="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left transition-colors duration-75 hover:bg-base-50 dark:hover:bg-base-0/4"
+									class="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-start transition-colors duration-75 hover:bg-base-50 dark:hover:bg-base-0/4"
 									on:click={() => openFileMatch(match)}
 								>
 									<FileTypeIcon name={match.name} type={match.type} />
 									<span class="min-w-0 flex-1 truncate text-xs text-base-800 dark:text-base-200">
 										{match.name}
 										{#if relativeParentPath(match.relative_path)}
-											<span class="ml-1.5 text-[0.6875rem] text-base-400 dark:text-base-600">
+											<span class="ms-1.5 text-[0.6875rem] text-base-400 dark:text-base-600">
 												{relativeParentPath(match.relative_path)}
 											</span>
 										{/if}
@@ -2942,11 +2963,11 @@
 								{#if match.content_matches.length > 0}
 									{@const preview = match.content_matches[0]}
 									<button
-										class="flex h-6 w-full items-center gap-2 rounded-lg pl-8 pr-2 text-left transition-colors duration-75 hover:bg-base-50 dark:hover:bg-base-0/4"
+										class="flex h-6 w-full items-center gap-2 rounded-lg ps-8 pe-2 text-start transition-colors duration-75 hover:bg-base-50 dark:hover:bg-base-0/4"
 										on:click={() => openContentMatch(match, preview)}
 									>
 										<span
-											class="w-6 shrink-0 text-right font-mono text-[0.625rem] text-base-400 dark:text-base-600"
+											class="w-6 shrink-0 text-end font-mono text-[0.625rem] text-base-400 dark:text-base-600"
 											>{preview.line}</span
 										>
 										<span
@@ -2971,14 +2992,14 @@
 							</div>
 							{#each contentOnlyMatches as match (match.path)}
 								<button
-									class="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left transition-colors duration-75 hover:bg-base-50 dark:hover:bg-base-0/4"
+									class="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-start transition-colors duration-75 hover:bg-base-50 dark:hover:bg-base-0/4"
 									on:click={() => openFileMatch(match)}
 								>
 									<FileTypeIcon name={match.name} type={match.type} />
 									<span class="min-w-0 flex-1 truncate text-xs text-base-800 dark:text-base-200">
 										{match.name}
 										{#if relativeParentPath(match.relative_path)}
-											<span class="ml-1.5 text-[0.6875rem] text-base-400 dark:text-base-600">
+											<span class="ms-1.5 text-[0.6875rem] text-base-400 dark:text-base-600">
 												{relativeParentPath(match.relative_path)}
 											</span>
 										{/if}
@@ -2987,11 +3008,11 @@
 								{#if match.content_matches.length > 0}
 									{@const preview = match.content_matches[0]}
 									<button
-										class="flex h-6 w-full items-center gap-2 rounded-lg pl-8 pr-2 text-left transition-colors duration-75 hover:bg-base-50 dark:hover:bg-base-0/4"
+										class="flex h-6 w-full items-center gap-2 rounded-lg ps-8 pe-2 text-start transition-colors duration-75 hover:bg-base-50 dark:hover:bg-base-0/4"
 										on:click={() => openContentMatch(match, preview)}
 									>
 										<span
-											class="w-6 shrink-0 text-right font-mono text-[0.625rem] text-base-400 dark:text-base-600"
+											class="w-6 shrink-0 text-end font-mono text-[0.625rem] text-base-400 dark:text-base-600"
 											>{preview.line}</span
 										>
 										<span
@@ -3046,7 +3067,7 @@
 				{/if}
 
 				{#if !isSearching && !loading && !error && !uploading && !(effectiveMachineId && $machines === null)}
-					{#if visibleEntries.length > 0 || creatingFolder || creatingFile}
+					{#if seen && (visibleEntries.length > 0 || creatingFolder || creatingFile)}
 						<ul
 							data-file-list
 							class={viewMode === 'grid'
@@ -3057,7 +3078,7 @@
 								<li
 									class={viewMode === 'grid'
 										? 'order-last flex h-24 min-w-0 flex-col items-center gap-0.5 rounded-xl px-1 py-2'
-										: 'flex h-7 items-center gap-1.5 pl-[26px] pr-2'}
+										: 'flex h-7 items-center gap-1.5 ps-[26px] pe-2'}
 								>
 									{#if viewMode === 'grid'}
 										<FileGridIcon
@@ -3076,6 +3097,7 @@
 										placeholder={$i18n.t('Folder name')}
 										aria-label={$i18n.t('Folder name')}
 										on:keydown={(e) => {
+											if (e.isComposing || e.keyCode === 229) return;
 											if (e.key === 'Enter') submitNewFolder();
 											if (e.key === 'Escape') {
 												creatingFolder = false;
@@ -3090,7 +3112,7 @@
 								<li
 									class={viewMode === 'grid'
 										? 'order-last flex h-24 min-w-0 flex-col items-center gap-0.5 rounded-xl px-1 py-2'
-										: 'flex h-7 items-center gap-1.5 pl-[26px] pr-2'}
+										: 'flex h-7 items-center gap-1.5 ps-[26px] pe-2'}
 								>
 									{#if viewMode === 'list'}
 										<FileTypeIcon name={newFileName} type="file" />
@@ -3106,6 +3128,7 @@
 										placeholder={$i18n.t('File name')}
 										aria-label={$i18n.t('File name')}
 										on:keydown={(e) => {
+											if (e.isComposing || e.keyCode === 229) return;
 											if (e.key === 'Enter') submitNewFile();
 											if (e.key === 'Escape') {
 												creatingFile = false;
@@ -3233,7 +3256,7 @@
 						{#if gitAvailable}
 							<button
 								type="button"
-								class="mr-auto flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs hover:bg-base-100 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-base-850"
+								class="me-auto flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs hover:bg-base-100 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-base-850"
 								disabled={loading ||
 									!!error ||
 									!savedPathLoaded ||
@@ -3241,7 +3264,7 @@
 									!!selectedFile}
 								on:click={() => (showCloneRepository = true)}
 							>
-								<Icon name="git-branch" size={14} />
+								<Icon name="git-branch" class="size-3.5" />
 								{$i18n.t('Clone repository')}
 							</button>
 						{/if}
@@ -3266,7 +3289,25 @@
 				{#if terminalExpanded}
 					<!-- Drag handle (at top of panel) -->
 					<!-- svelte-ignore a11y-no-static-element-interactions -->
-					<div class="relative cursor-row-resize group" on:mousedown={onHandleMouseDown}>
+					<div
+						class="relative cursor-row-resize touch-none group"
+						on:pointerdown={(event) => {
+							if (event.button !== 0) return;
+							event.preventDefault();
+							(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+							isDraggingHandle = true;
+							resizeY = event.clientY;
+							resizeHeight = terminalHeight;
+						}}
+						on:pointermove={(event) => {
+							if (!isDraggingHandle) return;
+							const maxH = containerEl ? containerEl.clientHeight - 100 : 500;
+							terminalHeight = Math.max(80, Math.min(maxH, resizeHeight + resizeY - event.clientY));
+						}}
+						on:pointerup={() => (isDraggingHandle = false)}
+						on:pointercancel={() => (isDraggingHandle = false)}
+						on:lostpointercapture={() => (isDraggingHandle = false)}
+					>
 						<div
 							class="h-px bg-transparent group-hover:bg-base-1000/10 dark:group-hover:bg-base-0/10 transition"
 						/>
@@ -3316,7 +3357,7 @@
 							refreshBrowser();
 						}}
 					>
-						<Icon name="refresh" size={14} strokeWidth={1.5} />
+						<Icon name="refresh" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('Refresh')}</span>
 					</button>
 					<button
@@ -3328,7 +3369,7 @@
 							startNewFile();
 						}}
 					>
-						<Icon name="file-plus" size={14} strokeWidth={1.5} />
+						<Icon name="file-plus" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('New File')}</span>
 					</button>
 					<button
@@ -3340,7 +3381,7 @@
 							startNewFolder();
 						}}
 					>
-						<Icon name="folder-plus" size={14} strokeWidth={1.5} />
+						<Icon name="folder-plus" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('New Folder')}</span>
 					</button>
 					<button
@@ -3352,7 +3393,7 @@
 							openUploadPicker();
 						}}
 					>
-						<Icon name="upload-tray" size={14} strokeWidth={1.5} />
+						<Icon name="upload-tray" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('Upload')}</span>
 					</button>
 					<button
@@ -3364,7 +3405,7 @@
 							openUploadPicker(true);
 						}}
 					>
-						<Icon name="folder-upload" size={14} strokeWidth={1.5} />
+						<Icon name="folder-upload" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('Upload Folder')}</span>
 					</button>
 					<button
@@ -3375,7 +3416,7 @@
 							downloadFile(currentPath);
 						}}
 					>
-						<Icon name="download-tray" size={14} strokeWidth={1.5} />
+						<Icon name="download-tray" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('Download')}</span>
 					</button>
 					<button
@@ -3386,7 +3427,7 @@
 							toggleHidden();
 						}}
 					>
-						<Icon name={showHidden ? 'eye-off' : 'eye'} size={14} strokeWidth={1.5} />
+						<Icon name={showHidden ? 'eye-off' : 'eye'} class="size-3.5" strokeWidth={1.5} />
 						<span>{showHidden ? $i18n.t('Hide Hidden Files') : $i18n.t('Show Hidden Files')}</span>
 					</button>
 				</DropdownMenu>
@@ -3400,13 +3441,13 @@
 		<form
 			use:positionFileAsk={fileAsk.anchor}
 			data-file-ask
-			class="fixed z-50 w-80 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-base-0 pt-3 pl-3 pr-2 pb-2 shadow-[0_16px_40px_-28px_rgba(0,0,0,0.55)] ring-1 ring-base-1000/5 dark:bg-base-850 dark:text-base-0 dark:ring-base-0/10"
+			class="fixed z-50 w-80 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-base-0 pt-3 ps-3 pe-2 pb-2 shadow-[0_16px_40px_-28px_rgba(0,0,0,0.55)] ring-1 ring-base-1000/5 dark:bg-base-850 dark:text-base-0 dark:ring-base-0/10"
 			aria-label={$i18n.t('Ask about this file')}
 			on:submit|preventDefault={submitFileAsk}
 		>
 			{#if fileAsk.text}
 				<blockquote
-					class="mb-2 border-l-2 border-base-200 pl-2 text-xs leading-4 text-base-500 dark:border-base-700 dark:text-base-400"
+					class="mb-2 border-s-2 border-base-200 ps-2 text-xs leading-4 text-base-500 dark:border-base-700 dark:text-base-400"
 				>
 					<span class="line-clamp-3 whitespace-pre-wrap break-words">{fileAsk.text}</span>
 				</blockquote>

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext } from '$lib/utils/page';
 	const { goto, url: pageUrl, tab: pageTab, active } = getPageContext();
 
@@ -13,11 +14,16 @@
 		config,
 		channels,
 		channelId as _channelId,
+		mobile,
 		showSidebar,
 		socket,
 		user
 	} from '$lib/stores';
 	import { getChannelById, getChannelMessages, sendMessage } from '$lib/apis/channels';
+	import {
+		applyResponseStreamEvent,
+		getOutputText
+	} from '$lib/components/chat/Messages/structuredOutput';
 
 	import Messages from './Messages.svelte';
 	import MessageInput from './MessageInput.svelte';
@@ -93,6 +99,7 @@
 	}
 
 	let currentId = null;
+	let loading: Promise<unknown> | null = null;
 
 	let scrollEnd = true;
 	let messagesContainerElement = null;
@@ -160,7 +167,7 @@
 		threadTrigger = null;
 		threadId = null;
 		await tick();
-		if (document.activeElement === document.body) {
+		if (!$mobile && document.activeElement === document.body) {
 			(trigger?.isConnected ? trigger : chatInputElement)?.focus();
 		}
 	};
@@ -192,6 +199,7 @@
 		}
 
 		currentId = id;
+		loading = null;
 		if ($active) updateLastReadAt(id);
 
 		top = false;
@@ -203,9 +211,9 @@
 		typingUsers = [];
 		typingUsersTimeout = {};
 
-		const messagesRequest = getChannelMessages(localStorage.token, id, 0).catch(() => null);
+		const messagesRequest = getChannelMessages(getAccessToken(), id, 0).catch(() => null);
 
-		channel = await getChannelById(localStorage.token, id).catch((error) => {
+		channel = await getChannelById(getAccessToken(), id).catch((error) => {
 			return null;
 		});
 
@@ -235,21 +243,26 @@
 				}
 
 				if ((data?.parent_id ?? null) === null) {
-					const idx = (messages ?? []).findIndex(
-						(message) =>
-							message.id === data.id || (data.temp_id && message.temp_id === data.temp_id)
-					);
+					const serverIdx = (messages ?? []).findIndex((message) => message.id === data.id);
+					const tempIdx = data.temp_id
+						? (messages ?? []).findIndex((message) => message.temp_id === data.temp_id)
+						: -1;
+					const idx = serverIdx !== -1 ? serverIdx : tempIdx;
 					if (idx === -1) {
 						messages = [{ ...data, temp_id: null }, ...(messages ?? [])];
 					} else {
 						// Confirm the existing row without changing its position or render key.
 						const previous = messages[idx];
+						const temp = tempIdx !== -1 ? messages[tempIdx] : previous;
 						messages[idx] = {
 							...previous,
 							...data,
 							temp_id: null,
-							client_id: previous.client_id ?? previous.id
+							client_id: temp.client_id ?? temp.id
 						};
+						if (serverIdx !== -1 && tempIdx !== -1 && serverIdx !== tempIdx) {
+							messages = messages.filter((_, messageIdx) => messageIdx !== tempIdx);
+						}
 					}
 
 					if (typingUsers.find((user) => user.id === event.user.id)) {
@@ -266,6 +279,18 @@
 
 				if (idx !== -1) {
 					messages[idx] = { ...messages[idx], ...data };
+				}
+			} else if (type === 'message:response:completion') {
+				const idx = (messages ?? []).findIndex((message) => message.id === data.id);
+
+				// data is true until Message fetches it, and that fetch includes the response stream.
+				if (idx !== -1 && messages[idx].data !== true) {
+					const output = applyResponseStreamEvent(messages[idx].data?.output ?? [], data.event);
+					messages[idx] = {
+						...messages[idx],
+						content: getOutputText(output),
+						data: { ...messages[idx].data, output }
+					};
 				}
 			} else if (type === 'message:delete') {
 				messages = messages
@@ -366,7 +391,7 @@
 		await tick();
 		if (id === channel_id) scrollToBottom();
 
-		const res = await sendMessage(localStorage.token, channel_id, message).catch((error) => {
+		const res = await sendMessage(getAccessToken(), channel_id, message).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -374,7 +399,18 @@
 		const idx = (messages ?? []).findIndex((message) => message.temp_id === tempId);
 		if (idx !== -1) {
 			if (res) {
-				messages[idx] = { ...messages[idx], ...res, temp_id: null };
+				const serverIdx = messages.findIndex((message) => message.id === res.id);
+				if (serverIdx !== -1 && serverIdx !== idx) {
+					messages[serverIdx] = {
+						...res,
+						...messages[serverIdx],
+						temp_id: null,
+						client_id: messages[idx].client_id ?? messages[idx].id
+					};
+					messages = messages.filter((_, messageIdx) => messageIdx !== idx);
+				} else {
+					messages[idx] = { ...messages[idx], ...res, temp_id: null };
+				}
 			} else {
 				messages = messages.filter((message) => message.temp_id !== tempId);
 			}
@@ -409,18 +445,97 @@
 		threadPanelWidth = Math.min(threadPanelWidth, contentWidth - MIN_MESSAGES_WIDTH);
 	}
 
+	const handleSocketConnect = async () => {
+		const channelId = id;
+		if (!channelId || !channel || messages === null) return;
+
+		const previousIds = new Set(messages.map((message) => message.id));
+		const newestPreviousAt = messages.find((message) => !message.temp_id)?.created_at ?? 0;
+		const request = getChannelMessages(getAccessToken(), channelId, 0).catch(() => null);
+		loading = request;
+		const latest = await request;
+		if (request !== loading) return;
+		loading = null;
+		if (id !== channelId || !channel || messages === null || !latest) return;
+
+		const currentById = new Map(messages.map((message) => [message.id, message]));
+		const latestIds = new Set(latest.map((message) => message.id));
+
+		let overlapIdx = -1;
+		if (latest.length >= 50) {
+			for (let idx = messages.length - 1; idx >= 0; idx--) {
+				if (previousIds.has(messages[idx].id) && latestIds.has(messages[idx].id)) {
+					overlapIdx = idx;
+					break;
+				}
+			}
+		}
+
+		const older =
+			overlapIdx !== -1
+				? messages.slice(overlapIdx + 1).filter((message) => !latestIds.has(message.id))
+				: [];
+		if (latest.length < 50) {
+			top = true;
+		} else if (overlapIdx === -1) {
+			top = false;
+		}
+
+		const oldestLatestAt = latest[latest.length - 1]?.created_at ?? 0;
+		const arrived = messages
+			.slice(0, overlapIdx !== -1 ? overlapIdx : messages.length)
+			.filter(
+				(message) =>
+					!latestIds.has(message.id) &&
+					(message.temp_id ||
+						(!previousIds.has(message.id) && message.created_at >= oldestLatestAt))
+			);
+		const refreshed = latest.map((message) => {
+			const existing = currentById.get(message.id);
+			if (!existing) return message;
+			const keepData =
+				message.data === true &&
+				existing.data &&
+				typeof existing.data === 'object' &&
+				message.updated_at === existing.updated_at;
+			if (!keepData && !existing.client_id) return message;
+			return {
+				...message,
+				...(existing.client_id ? { client_id: existing.client_id } : {}),
+				...(keepData ? { data: existing.data } : {})
+			};
+		});
+
+		const hasNewMessages = latest.some(
+			(message) => !previousIds.has(message.id) && message.created_at >= newestPreviousAt
+		);
+		messages = [...arrived, ...refreshed, ...older];
+
+		if (hasNewMessages && $active && document.visibilityState === 'visible') {
+			updateLastReadAt(channelId);
+		}
+
+		await tick();
+		if (hasNewMessages && scrollEnd) {
+			scrollToBottom();
+		}
+	};
+
 	onMount(() => {
 		mounted = true;
 
 		$socket?.on('events:channel', channelEventHandler);
+		$socket?.on('connect', handleSocketConnect);
 	});
 
 	onDestroy(() => {
+		loading = null;
 		stopInvitation();
 		// last read at
 		if ($active) updateLastReadAt(id);
 		if ($_channelId === id) _channelId.set(null);
 		$socket?.off('events:channel', channelEventHandler);
+		$socket?.off('connect', handleSocketConnect);
 	});
 	import PageTitle from '$lib/components/common/PageTitle.svelte';
 </script>
@@ -466,7 +581,7 @@
 			{channel}
 			onPin={pinHandler}
 			onUpdate={async () => {
-				channel = await getChannelById(localStorage.token, id).catch((error) => {
+				channel = await getChannelById(getAccessToken(), id).catch((error) => {
 					return null;
 				});
 			}}
@@ -520,23 +635,28 @@
 									onReply={async (message) => {
 										replyToMessage = message;
 										await tick();
-										chatInputElement?.focus();
+										if (!$mobile) chatInputElement?.focus();
 									}}
 									onThread={async (id: string, trigger: HTMLButtonElement) => {
 										threadTrigger = trigger;
 										threadId = id;
 										await tick();
-										threadChatInputElement?.focus();
+										if (!$mobile) threadChatInputElement?.focus();
 									}}
 									onPin={pinHandler}
 									onLoad={async () => {
 										const newMessages = await getChannelMessages(
-											localStorage.token,
+											getAccessToken(),
 											id,
 											messages.length
 										);
 
-										messages = [...messages, ...newMessages];
+										messages = [
+											...messages,
+											...newMessages.filter(
+												(item) => !messages.some((existing) => existing.id === item.id)
+											)
+										];
 
 										if (newMessages.length < 50) {
 											top = true;
@@ -548,7 +668,7 @@
 						</div>
 					</div>
 
-					<div class=" pb-3 px-3">
+					<div class=" pb-[max(0.75rem,calc(env(safe-area-inset-bottom)/2))] px-3">
 						<MessageInput
 							id="root"
 							{messages}

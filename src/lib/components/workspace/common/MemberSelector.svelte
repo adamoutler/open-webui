@@ -1,11 +1,12 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import ProfileImage from '$lib/components/chat/Messages/ProfileImage.svelte';
 	import { toast } from 'svelte-sonner';
 	import { getContext, onMount, onDestroy } from 'svelte';
 
 	const i18n = getContext('i18n') as any;
 
-	import { user as _user } from '$lib/stores';
+	import { config, user as _user } from '$lib/stores';
 	import { getUserInfoById, searchUsers } from '$lib/apis/users';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 
@@ -19,16 +20,20 @@
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import Checkbox from '$lib/components/common/Checkbox.svelte';
 	import { getGroups } from '$lib/apis/groups';
+	import { getTeams, type Team } from '$lib/apis/teams';
+	import TeamIcon from '$lib/components/teams/TeamIcon.svelte';
 	import type { App } from '$lib/apis/apps';
 	import Grid from '$lib/components/icons/Grid.svelte';
 
 	export let includeGroups = true;
+	export let includeTeams = false;
 	export let includeUsers = true;
-	export let pagination = false;
+	export let pagination = true;
 	export let includeSessionUser = false;
 	export let accessGrants: { principal_type: string; principal_id: string }[] = [];
 
 	export let groupIds: string[] = [];
+	export let teamIds: string[] = [];
 	export let userIds: string[] = [];
 	export let appIds: string[] = [];
 	export let apps: App[] = [];
@@ -38,6 +43,7 @@
 
 	let groups: any[] | null = null;
 	let filteredGroups: any[] = [];
+	let teams: Team[] = [];
 
 	const hasGrant = (principalType: string, principalId: string) =>
 		accessGrants.some(
@@ -50,6 +56,10 @@
 					group.name.toLowerCase().includes(query.toLowerCase()) && !hasGrant('group', group.id)
 			)
 		: [];
+
+	$: filteredTeams = teams.filter(
+		(team) => team.name.toLowerCase().includes(query.toLowerCase()) && !hasGrant('team', team.id)
+	);
 
 	$: filteredUsers = (users ?? []).filter(
 		(user) => !hasGrant('user', user.id) && (includeSessionUser || user?.id !== $_user?.id)
@@ -68,6 +78,12 @@
 		}
 	};
 
+	const toggleTeam = (team: Team) => {
+		teamIds = teamIds.includes(team.id)
+			? teamIds.filter((id) => id !== team.id)
+			: [...teamIds, team.id];
+	};
+
 	const toggleGroup = (group: { id: string; [key: string]: any }) => {
 		if ((groupIds ?? []).includes(group.id)) {
 			groupIds = groupIds.filter((id) => id !== group.id);
@@ -84,19 +100,28 @@
 
 	let query = '';
 	let searchDebounceTimer: ReturnType<typeof setTimeout>;
+	let searchController: AbortController;
 	let orderBy = 'name'; // default sort key
 	let direction = 'asc'; // default sort order
 
 	const getUserList = async () => {
+		searchController?.abort();
+		searchController = new AbortController();
+		const { signal } = searchController;
 		try {
-			const res = await searchUsers(localStorage.token, query, orderBy, direction, page).catch(
-				(error) => {
-					toast.error(`${error}`);
-					return null;
-				}
-			);
+			const res = await searchUsers(
+				getAccessToken(),
+				query,
+				orderBy,
+				direction,
+				page,
+				signal
+			).catch((error) => {
+				if (!signal.aborted) toast.error(`${error}`);
+				return null;
+			});
 
-			if (res) {
+			if (res && !signal.aborted) {
 				users = res.users;
 				total = res.total;
 			}
@@ -106,26 +131,39 @@
 	};
 
 	const handleSearchInput = () => {
+		searchController?.abort();
 		clearTimeout(searchDebounceTimer);
 		searchDebounceTimer = setTimeout(() => {
-			if (includeUsers) getUserList();
+			if (includeUsers) {
+				if (page !== 1) {
+					page = 1;
+				} else {
+					getUserList();
+				}
+			}
 		}, 300);
 	};
 
 	onDestroy(() => {
+		searchController?.abort();
 		clearTimeout(searchDebounceTimer);
 	});
 
 	$: if (includeUsers && page !== null && orderBy !== null && direction !== null) {
 		getUserList();
 	} else if (!includeUsers) {
+		searchController?.abort();
 		users = [];
 		total = 0;
 	}
 
 	onMount(async () => {
+		teams =
+			includeTeams && $config?.features?.enable_teams
+				? await getTeams(getAccessToken()).catch(() => [])
+				: [];
 		groups = includeGroups
-			? await getGroups(localStorage.token, true).catch((error) => {
+			? await getGroups(getAccessToken(), true).catch((error) => {
 					console.error(error);
 					return [];
 				})
@@ -133,7 +171,7 @@
 
 		if (userIds.length > 0) {
 			userIds.forEach(async (id) => {
-				const res = await getUserInfoById(localStorage.token, id).catch((error) => {
+				const res = await getUserInfoById(getAccessToken(), id).catch((error) => {
 					console.error(error);
 					return null;
 				});
@@ -151,6 +189,28 @@
 			<Spinner className="size-5" />
 		</div>
 	{:else}
+		{#if teamIds.length > 0}
+			<div class="mx-1 mb-1.5">
+				<div class="text-xs text-base-500 mx-0.5 mb-1">
+					{teamIds.length}
+					{$i18n.t('teams')}
+				</div>
+				<div class="flex gap-1 flex-wrap">
+					{#each teams.filter((team) => teamIds.includes(team.id)) as team (team.id)}
+						<button
+							type="button"
+							class="inline-flex items-center gap-1 px-2 py-1 bg-base-100/50 dark:bg-base-850 rounded-lg text-xs"
+							on:click={() => toggleTeam(team)}
+						>
+							<TeamIcon {team} className="size-3.5" />
+							{team.name}
+							<XMark className="size-3" />
+						</button>
+					{/each}
+				</div>
+			</div>
+		{/if}
+
 		{#if groupIds.length > 0}
 			<div class="mx-1 mb-1.5">
 				<div class="text-xs text-base-500 mx-0.5 mb-1">
@@ -232,6 +292,29 @@
 		{/if}
 		<div class="mb-1 flex items-center gap-1.5 px-1 py-1 text-base-400">
 			<Search className="size-3.5 shrink-0" />
+			<div class="sr-only" aria-live="polite" aria-atomic="true">
+				{#if query && users !== null}
+					{(includeUsers ? filteredUsers.length : 0) +
+						(includeGroups ? filteredGroups.length : 0) +
+						filteredTeams.length +
+						filteredApps.length ===
+					0
+						? $i18n.t('No users were found.')
+						: (includeUsers ? filteredUsers.length : 0) +
+									(includeGroups ? filteredGroups.length : 0) +
+									filteredTeams.length +
+									filteredApps.length ===
+							  1
+							? $i18n.t('1 item')
+							: $i18n.t('{{count}} items', {
+									count:
+										(includeUsers ? filteredUsers.length : 0) +
+										(includeGroups ? filteredGroups.length : 0) +
+										filteredTeams.length +
+										filteredApps.length
+								})}
+				{/if}
+			</div>
 			<input
 				class="min-w-0 flex-1 border-0 bg-transparent p-0 text-xs text-base-900 shadow-none outline-none placeholder:text-base-400 focus:ring-0 dark:text-base-100"
 				bind:value={query}
@@ -241,10 +324,43 @@
 			/>
 		</div>
 
-		{#if (includeUsers && filteredUsers.length > 0) || (includeGroups && filteredGroups.length > 0) || filteredApps.length > 0}
+		{#if (includeUsers && filteredUsers.length > 0) || (includeGroups && filteredGroups.length > 0) || filteredTeams.length > 0 || filteredApps.length > 0}
 			<div class="scrollbar-hidden relative whitespace-nowrap w-full max-w-full">
-				<div class=" text-sm text-left text-base-500 dark:text-base-400 w-full max-w-full">
+				<div class=" text-sm text-start text-base-500 dark:text-base-400 w-full max-w-full">
 					<div class="w-full max-h-96 overflow-y-auto rounded-lg">
+						{#if filteredTeams.length > 0}
+							<div class="text-xs text-base-500 mb-1 mx-1">
+								{$i18n.t('Teams')}
+							</div>
+
+							<div class="mb-3">
+								{#each filteredTeams as team (team.id)}
+									<div class="text-xs flex items-center justify-between w-full">
+										<button
+											type="button"
+											class="px-3 py-1.5 font-normal text-base-900 dark:text-base-0 flex-1 min-w-0"
+											on:click={() => toggleTeam(team)}
+										>
+											<div class="flex items-center gap-2">
+												<TeamIcon {team} />
+												<span class="truncate">{team.name}</span>
+												<span class="text-base-500">{team.member_count}</span>
+											</div>
+										</button>
+										<div class="px-3 py-1">
+											<div class=" translate-y-0.5">
+												<Checkbox
+													ariaLabel={team.name}
+													on:change={() => toggleTeam(team)}
+													state={teamIds.includes(team.id) ? 'checked' : 'unchecked'}
+												/>
+											</div>
+										</div>
+									</div>
+								{/each}
+							</div>
+						{/if}
+
 						{#if includeGroups && filteredGroups.length > 0}
 							<div class="text-xs text-base-500 mb-1 mx-1">
 								{$i18n.t('Groups')}
@@ -257,13 +373,18 @@
 									>
 										<button
 											type="button"
-											class="px-3 py-1.5 font-normal text-base-900 dark:text-base-0 flex-1"
+											class="px-3 py-1.5 font-normal text-base-900 dark:text-base-0 flex-1 min-w-0"
 											on:click={() => toggleGroup(group)}
 										>
 											<div class="flex items-center gap-2">
-												<Tooltip content={group.name} placement="top-start">
-													<div class="font-normal truncate flex items-center gap-1">
-														{group.name} <span class="text-base-500">{group.member_count}</span>
+												<Tooltip
+													content={group.name}
+													placement="top-start"
+													className="flex min-w-0"
+												>
+													<div class="font-normal flex min-w-0 items-center gap-1">
+														<span class="truncate">{group.name}</span>
+														<span class="shrink-0 text-base-500">{group.member_count}</span>
 													</div>
 												</Tooltip>
 											</div>
@@ -306,7 +427,7 @@
 												</ProfilePreview>
 												<button
 													type="button"
-													class="min-w-0 truncate text-left font-normal"
+													class="min-w-0 truncate text-start font-normal"
 													aria-pressed={userIds.includes(user.id)}
 													on:click={() => toggleUser(user)}>{user.name}</button
 												>
@@ -315,7 +436,7 @@
 													<div>
 														<span class="relative flex size-1.5">
 															<span
-																class="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-400 opacity-75"
+																class="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-green-400 opacity-75"
 															></span>
 															<span class="relative inline-flex size-1.5 rounded-full bg-green-500"
 															></span>
@@ -388,6 +509,10 @@
 			<div class="text-base-500 text-xs text-center py-5 px-10">
 				{$i18n.t('No users were found.')}
 			</div>
+		{/if}
+
+		{#if pagination && includeUsers && total > 30}
+			<Pagination bind:page count={total} perPage={30} />
 		{/if}
 	{/if}
 </div>

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { focusIfLost } from '$lib/utils/listFocus';
-	import { createEventDispatcher, getContext, tick } from 'svelte';
+	import { createEventDispatcher, getContext, onMount, tick } from 'svelte';
 	import { settings } from '$lib/stores';
 	import type { CalendarEventModel, CalendarModel } from '$lib/apis/calendar';
 	import CalendarEventChip from './CalendarEventChip.svelte';
@@ -30,6 +30,10 @@
 	$: calColorMap = calendars.reduce(
 		(acc, c) => ({ ...acc, [c.id]: c.color }),
 		{} as Record<string, string | null>
+	);
+	$: calNameMap = calendars.reduce(
+		(acc, c) => ({ ...acc, [c.id]: c.name }),
+		{} as Record<string, string>
 	);
 	$: filteredEvents = events.filter((e) => visibleCalendarIds.has(e.calendar_id));
 
@@ -191,6 +195,20 @@
 		}).format(Math.round(minutes));
 	}
 
+	// The now line in week and day views, moved on each minute boundary.
+	let now = new Date();
+	onMount(() => {
+		let timer: ReturnType<typeof setTimeout>;
+		const tickNow = () => {
+			now = new Date();
+			timer = setTimeout(tickNow, 60_000 - (now.getTime() % 60_000));
+		};
+		tickNow();
+		return () => clearTimeout(timer);
+	});
+	$: nowMinute = now.getHours() * 60 + now.getMinutes();
+	$: showNow = timeColumns.some((d) => d.toDateString() === now.toDateString());
+
 	// Open week and day views scrolled to the current hour.
 	let scroller: HTMLElement;
 	$: if (scroller) {
@@ -206,8 +224,21 @@
 	// How far below the event's top it was grabbed, so it lands where it is drawn.
 	let grabOffsetPx = 0;
 
+	// Events in a subscribed calendar come from its link alone; a calendar shared to view can't be changed.
+	// A CalDAV calendar is written back to its server.
+	$: readOnlyCalendarIds = new Set(
+		calendars
+			.filter((c) => (c.data?.source && c.data.source.type !== 'caldav') || !c.write_access)
+			.map((c) => c.id)
+	);
+
 	function canMove(e: CalendarEventModel): boolean {
-		return !e.rrule && !e.instance_id && !e.meta?.automation_id;
+		return (
+			!e.rrule &&
+			!e.instance_id &&
+			!e.meta?.automation_id &&
+			!readOnlyCalendarIds.has(e.calendar_id)
+		);
 	}
 
 	function startDrag(e: DragEvent, event: CalendarEventModel) {
@@ -320,7 +351,7 @@
 		<div class="flex-1 flex flex-col min-h-0 px-3 pb-3">
 			<div class="grid grid-cols-7">
 				{#each DAY_NAMES as day}
-					<div class="px-2 py-1.5 text-xs text-base-400 dark:text-base-500 text-left truncate">
+					<div class="px-2 py-1.5 text-xs text-base-400 dark:text-base-500 text-start truncate">
 						{day}
 					</div>
 				{/each}
@@ -335,14 +366,14 @@
 					{@const col = i % 7}
 					{@const row = Math.floor(i / 7)}
 					<div
-						class="relative p-1 min-h-0 text-left overflow-hidden transition cursor-pointer flex flex-col
+						class="relative p-1 min-h-0 text-start overflow-hidden transition cursor-pointer flex flex-col
 							{isCurrentMonth(day) ? '' : ($settings?.highContrastMode ?? false) ? 'opacity-80' : 'opacity-40'}
 							{dropTarget === key
 							? 'bg-base-100/60 dark:bg-base-800/40'
 							: 'hover:bg-base-50/80 dark:hover:bg-base-850/30'}
-							{col > 0 ? 'border-l border-base-100/20 dark:border-base-850/20' : ''}
+							{col > 0 ? 'border-s border-base-100/20 dark:border-base-850/20' : ''}
 							{row > 0 ? 'border-t border-base-100/20 dark:border-base-850/20' : ''}"
-						role="list"
+						role="presentation"
 						on:dragover={(e) => allowDrop(e, key)}
 						on:drop|preventDefault={() => dropOn(day)}
 					>
@@ -370,6 +401,7 @@
 								<CalendarEventChip
 									event={evt}
 									calendarColor={calColorMap[evt.calendar_id]}
+									calendarName={calNameMap[evt.calendar_id]}
 									draggable={canMove(evt)}
 									on:dragstart={(e) => startDrag(e, evt)}
 									on:dragend={endDrag}
@@ -379,7 +411,7 @@
 							{#if dayEvents.length > 3}
 								<button
 									type="button"
-									class="pointer-events-auto text-[0.625rem] text-base-400 dark:text-base-500 px-1 mt-auto hover:text-base-700 dark:hover:text-base-200 text-left w-full truncate z-10"
+									class="pointer-events-auto text-[0.625rem] text-base-400 dark:text-base-500 px-1 mt-auto hover:text-base-700 dark:hover:text-base-200 text-start w-full truncate z-10"
 									on:click={() => goToDayView(day, dayEvents[3])}
 								>
 									{$i18n.t('and {{COUNT}} more', { COUNT: dayEvents.length - 3 })}
@@ -396,23 +428,20 @@
 		{@const gridCols = `4rem repeat(${timeColumns.length}, minmax(0, 1fr))`}
 		<div class="flex-1 flex flex-col min-h-0 px-3 pb-3">
 			<div
-				bind:this={scroller}
-				class="flex-1 overflow-auto rounded-2xl border border-base-100/30 dark:border-base-850/30"
+				class="flex-1 min-h-0 overflow-x-auto overflow-y-hidden rounded-2xl border border-base-100/30 dark:border-base-850/30"
 			>
-				<div class={view === 'week' ? 'min-w-[43.75rem]' : ''}>
-					<div
-						class="sticky top-0 z-20 bg-base-0 dark:bg-base-900 border-b border-base-100/30 dark:border-base-850/30"
-					>
+				<div class="flex h-full flex-col {view === 'week' ? 'min-w-[43.75rem]' : ''}">
+					<div class="shrink-0 border-b border-base-100/30 dark:border-base-850/30">
 						<div class="grid" style="grid-template-columns: {gridCols};">
 							<div
-								class="self-center pr-2 text-right text-[0.625rem] text-base-400 dark:text-base-500 truncate"
+								class="self-center pe-2 text-end text-[0.625rem] text-base-400 dark:text-base-500 truncate"
 							>
 								{tzLabel}
 							</div>
 							{#each timeColumns as day}
 								<button
 									type="button"
-									class="flex items-center justify-center gap-1.5 py-2 text-xs border-l border-base-100/20 dark:border-base-850/20 hover:bg-base-50/50 dark:hover:bg-base-850/20 transition"
+									class="flex items-center justify-center gap-1.5 py-2 text-xs border-s border-base-100/20 dark:border-base-850/20 hover:bg-base-50/50 dark:hover:bg-base-850/20 transition"
 									aria-label={formatDay(day)}
 									on:click={() => handleDayClick(day)}
 								>
@@ -436,11 +465,11 @@
 								{#each timeColumns as day}
 									{@const key = dayKey(day)}
 									<div
-										class="min-w-0 px-0.5 pb-1 border-l border-base-100/20 dark:border-base-850/20 {dropTarget ===
+										class="min-w-0 px-0.5 pb-1 border-s border-base-100/20 dark:border-base-850/20 {dropTarget ===
 										key
 											? 'bg-base-100/60 dark:bg-base-800/40'
 											: ''}"
-										role="list"
+										role="presentation"
 										on:dragover={(e) => allowDrop(e, key)}
 										on:drop|preventDefault={() => dropOn(day)}
 									>
@@ -448,6 +477,7 @@
 											<CalendarEventChip
 												event={evt}
 												calendarColor={calColorMap[evt.calendar_id]}
+												calendarName={calNameMap[evt.calendar_id]}
 												draggable={canMove(evt)}
 												on:dragstart={(e) => startDrag(e, evt)}
 												on:dragend={endDrag}
@@ -460,89 +490,122 @@
 						{/if}
 					</div>
 
-					<div class="grid" style="grid-template-columns: {gridCols}; height: {24 * HOUR_REM}rem;">
-						<div class="relative select-none">
-							{#each hours.slice(1) as hour}
+					<div bind:this={scroller} class="min-h-0 flex-1 overflow-y-auto">
+						<div
+							class="grid"
+							style="grid-template-columns: {gridCols}; height: {24 * HOUR_REM}rem;"
+						>
+							<div class="relative select-none">
+								{#each hours.slice(1) as hour}
+									{#if !showNow || (Math.abs(hour * 60 - nowMinute) / 60) * HOUR_REM >= MIN_EVENT_REM}
+										<div
+											class="absolute end-2 -translate-y-1/2 text-[0.625rem] text-base-400 dark:text-base-500"
+											style="top: {hour * HOUR_REM}rem;"
+										>
+											{formatHour(hour)}
+										</div>
+									{/if}
+								{/each}
+								{#if showNow}
+									<div
+										class="absolute end-2 -translate-y-1/2 text-[0.625rem] font-medium text-blue-500"
+										style="top: {(nowMinute / 60) * HOUR_REM}rem;"
+									>
+										{formatTime(now.getTime())}
+									</div>
+								{/if}
+							</div>
+
+							{#each timeColumns as day}
+								{@const key = dayKey(day)}
 								<div
-									class="absolute right-2 -translate-y-1/2 text-[0.625rem] text-base-400 dark:text-base-500"
-									style="top: {hour * HOUR_REM}rem;"
+									class="relative border-s border-base-100/20 dark:border-base-850/20"
+									role="presentation"
+									on:dragover={(e) => allowTimeDrop(e, key)}
+									on:drop|preventDefault={(e) => dropOn(day, minuteAt(e))}
 								>
-									{formatHour(hour)}
+									{#each hours as hour}
+										<button
+											type="button"
+											class="absolute inset-x-0 transition hover:bg-base-50/50 dark:hover:bg-base-850/20 {hour >
+											0
+												? 'border-t border-base-100/15 dark:border-base-850/15'
+												: ''}"
+											style="top: {hour * HOUR_REM}rem; height: {HOUR_REM}rem;"
+											data-slot={new Date(day).setHours(hour, 0, 0, 0)}
+											aria-label={formatDayHour(day, hour)}
+											on:click={() => handleHourClick(day, hour)}
+										></button>
+									{/each}
+
+									{#if dragged && !dragged.all_day && dropTarget === `time-${key}` && dropMinute !== null}
+										<div
+											class="absolute inset-x-0.5 rounded-md bg-base-100/60 dark:bg-base-800/40 pointer-events-none"
+											style="top: {(dropMinute / 60) * HOUR_REM}rem; height: {Math.max(
+												MIN_EVENT_REM,
+												(((dragged.end_at ?? dragged.start_at) - dragged.start_at) /
+													NS /
+													3_600_000) *
+													HOUR_REM
+											)}rem;"
+										></div>
+									{/if}
+
+									{#each layoutDay(day, filteredEvents) as p (p.event.instance_id || p.event.id)}
+										{@const color = p.event.color || calColorMap[p.event.calendar_id] || '#3b82f6'}
+										{@const tint = `color-mix(in srgb, ${color} 20%, transparent)`}
+										{@const oneLine = p.height < 2 * MIN_EVENT_REM}
+										<button
+											type="button"
+											class="absolute flex overflow-hidden rounded-md ps-3 pe-1.5 text-start {oneLine
+												? 'items-center gap-1.5'
+												: 'flex-col justify-start gap-0.5 py-1'} text-[0.6875rem] leading-tight text-base-800 dark:text-base-100 bg-base-0 dark:bg-base-900 hover:brightness-95 dark:hover:brightness-125 transition {dragged ===
+											p.event
+												? 'opacity-50'
+												: ''}"
+											style="top: {p.top}rem; height: {p.height}rem; inset-inline-start: calc({(p.col /
+												p.cols) *
+												100}% + 2px); width: calc({100 /
+												p.cols}% - 4px); background-image: linear-gradient({tint}, {tint});"
+											draggable={canMove(p.event)}
+											on:dragstart={(e) => startDrag(e, p.event)}
+											on:dragend={endDrag}
+											on:click={() => handleEventClick(p.event)}
+										>
+											<span
+												class="absolute start-1 top-1 bottom-1 w-[3px] rounded-full"
+												style="background-color: {color};"
+											></span>
+											<div class="{oneLine ? 'truncate' : 'line-clamp-3 break-words'} font-medium">
+												{p.event.title}
+											</div>
+											<div
+												class="shrink-0 truncate text-[0.625rem] text-base-500 dark:text-base-400"
+											>
+												{formatTime(p.event.start_at / NS)}{!oneLine &&
+												p.event.end_at &&
+												p.event.end_at > p.event.start_at
+													? ` · ${formatMinutes((p.event.end_at - p.event.start_at) / NS / 60_000)}`
+													: ''}
+											</div>
+											{#if calNameMap[p.event.calendar_id]}
+												<span class="sr-only">, {calNameMap[p.event.calendar_id]}</span>
+											{/if}
+										</button>
+									{/each}
+
+									{#if showNow}
+										<div
+											class="absolute inset-x-0 z-10 h-px pointer-events-none {day.toDateString() ===
+											now.toDateString()
+												? 'bg-blue-500'
+												: 'bg-blue-500/30'}"
+											style="top: {(nowMinute / 60) * HOUR_REM}rem;"
+										></div>
+									{/if}
 								</div>
 							{/each}
 						</div>
-
-						{#each timeColumns as day}
-							{@const key = dayKey(day)}
-							<div
-								class="relative border-l border-base-100/20 dark:border-base-850/20"
-								role="list"
-								on:dragover={(e) => allowTimeDrop(e, key)}
-								on:drop|preventDefault={(e) => dropOn(day, minuteAt(e))}
-							>
-								{#each hours as hour}
-									<button
-										type="button"
-										class="absolute inset-x-0 transition hover:bg-base-50/50 dark:hover:bg-base-850/20 {hour >
-										0
-											? 'border-t border-base-100/15 dark:border-base-850/15'
-											: ''}"
-										style="top: {hour * HOUR_REM}rem; height: {HOUR_REM}rem;"
-										data-slot={new Date(day).setHours(hour, 0, 0, 0)}
-										aria-label={formatDayHour(day, hour)}
-										on:click={() => handleHourClick(day, hour)}
-									></button>
-								{/each}
-
-								{#if dragged && !dragged.all_day && dropTarget === `time-${key}` && dropMinute !== null}
-									<div
-										class="absolute inset-x-0.5 rounded-md bg-base-100/60 dark:bg-base-800/40 pointer-events-none"
-										style="top: {(dropMinute / 60) * HOUR_REM}rem; height: {Math.max(
-											MIN_EVENT_REM,
-											(((dragged.end_at ?? dragged.start_at) - dragged.start_at) / NS / 3_600_000) *
-												HOUR_REM
-										)}rem;"
-									></div>
-								{/if}
-
-								{#each layoutDay(day, filteredEvents) as p (p.event.instance_id || p.event.id)}
-									{@const color = p.event.color || calColorMap[p.event.calendar_id] || '#3b82f6'}
-									{@const tint = `color-mix(in srgb, ${color} 20%, transparent)`}
-									{@const oneLine = p.height < 2 * MIN_EVENT_REM}
-									<button
-										type="button"
-										class="absolute flex overflow-hidden rounded-md pl-3 pr-1.5 text-left {oneLine
-											? 'items-center gap-1.5'
-											: 'flex-col justify-start gap-0.5 py-1'} text-[0.6875rem] leading-tight text-base-800 dark:text-base-100 bg-base-0 dark:bg-base-900 hover:brightness-95 dark:hover:brightness-125 transition {dragged ===
-										p.event
-											? 'opacity-50'
-											: ''}"
-										style="top: {p.top}rem; height: {p.height}rem; left: calc({(p.col / p.cols) *
-											100}% + 2px); width: calc({100 /
-											p.cols}% - 4px); background-image: linear-gradient({tint}, {tint});"
-										draggable={canMove(p.event)}
-										on:dragstart={(e) => startDrag(e, p.event)}
-										on:dragend={endDrag}
-										on:click={() => handleEventClick(p.event)}
-									>
-										<span
-											class="absolute left-1 top-1 bottom-1 w-[3px] rounded-full"
-											style="background-color: {color};"
-										></span>
-										<div class="{oneLine ? 'truncate' : 'line-clamp-3 break-words'} font-medium">
-											{p.event.title}
-										</div>
-										<div class="shrink-0 truncate text-[0.625rem] text-base-500 dark:text-base-400">
-											{formatTime(p.event.start_at / NS)}{!oneLine &&
-											p.event.end_at &&
-											p.event.end_at > p.event.start_at
-												? ` · ${formatMinutes((p.event.end_at - p.event.start_at) / NS / 60_000)}`
-												: ''}
-										</div>
-									</button>
-								{/each}
-							</div>
-						{/each}
 					</div>
 				</div>
 			</div>

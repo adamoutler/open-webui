@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext } from '$lib/utils/page';
 	const { goto } = getPageContext();
 
@@ -42,7 +43,7 @@
 		const model = $baseModels.find((model) => model.id === selectedModelId);
 
 		const [res, controller] = await chatCompletion(
-			localStorage.token,
+			getAccessToken(),
 			{
 				model: model.id,
 				stream: true,
@@ -155,7 +156,7 @@
 					</select>
 				</div>
 
-				<div class="flex gap-2 shrink-0 ml-2">
+				<div class="flex gap-2 shrink-0 ms-2">
 					{#if !loading}
 						<button
 							class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"

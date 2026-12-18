@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { getContext } from 'svelte';
 	const i18n = getContext<any>('i18n');
@@ -31,7 +32,7 @@
 	};
 	const removeAppHandler = async (appId: string) => {
 		try {
-			await removeAppFromChannel(localStorage.token, channel.id, appId);
+			await removeAppFromChannel(getAccessToken(), channel.id, appId);
 			await updateMembers();
 		} catch (error) {
 			toast.error(`${error}`);
@@ -59,7 +60,7 @@
 	};
 
 	const removeMemberHandler = async (userId) => {
-		const res = await removeMembersById(localStorage.token, channel.id, {
+		const res = await removeMembersById(getAccessToken(), channel.id, {
 			user_ids: [userId]
 		}).catch((error) => {
 			toast.error(`${error}`);
@@ -77,7 +78,7 @@
 	const init = async () => {
 		joinedApps = [];
 		if (show && channel?.type !== 'dm' && $config?.features?.enable_apps) {
-			joinedApps = await getChannelAppsById(localStorage.token, channel.id).catch((error) => {
+			joinedApps = await getChannelAppsById(getAccessToken(), channel.id).catch((error) => {
 				toast.error(`${error}`);
 				return [];
 			});
@@ -106,7 +107,7 @@
 				<div class="text-sm font-medium self-center">
 					<div class="flex items-center gap-0.5 shrink-0">
 						{#if channel?.type === 'dm'}
-							<div class=" text-left self-center overflow-hidden w-full line-clamp-1 flex-1">
+							<div class=" text-start self-center overflow-hidden w-full line-clamp-1 flex-1">
 								{$i18n.t('Direct Message')}
 							</div>
 						{:else}
@@ -118,7 +119,7 @@
 								{/if}
 							</div>
 
-							<div class=" text-left self-center overflow-hidden w-full line-clamp-1 flex-1">
+							<div class=" text-start self-center overflow-hidden w-full line-clamp-1 flex-1">
 								{channel.name}
 							</div>
 						{/if}
@@ -156,7 +157,7 @@
 											showAddMembersModal = true;
 										}
 									: null}
-								onRemove={channel?.type === 'group' && channel?.is_manager
+								onRemove={channel?.type === 'group' && canManage
 									? (userId) => {
 											removeMemberHandler(userId);
 										}

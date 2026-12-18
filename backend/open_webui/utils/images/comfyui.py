@@ -17,7 +17,7 @@ default_headers = {'User-Agent': 'Mozilla/5.0'}
 
 
 async def queue_prompt(prompt, client_id, base_url, api_key):
-    log.info('queue_prompt')
+    log.debug('queue_prompt')
     p = {'prompt': prompt, 'client_id': client_id}
     log.debug('queue_prompt data: %s', p)
     try:
@@ -36,7 +36,7 @@ async def queue_prompt(prompt, client_id, base_url, api_key):
 
 
 async def get_image(filename, subfolder, folder_type, base_url, api_key):
-    log.info('get_image')
+    log.debug('get_image')
     data = {'filename': filename, 'subfolder': subfolder, 'type': folder_type}
     url_values = urllib.parse.urlencode(data)
     session = await get_session()
@@ -50,14 +50,14 @@ async def get_image(filename, subfolder, folder_type, base_url, api_key):
 
 
 def get_image_url(filename, subfolder, folder_type, base_url):
-    log.info('get_image')
+    log.debug('get_image')
     data = {'filename': filename, 'subfolder': subfolder, 'type': folder_type}
     url_values = urllib.parse.urlencode(data)
     return f'{base_url}/view?{url_values}'
 
 
 async def get_history(prompt_id, base_url, api_key):
-    log.info('get_history')
+    log.debug('get_history')
     session = await get_session()
     async with session.get(
         f'{base_url}/history/{prompt_id}',
@@ -196,13 +196,21 @@ def _apply_workflow_nodes(workflow, nodes, model, payload):
         elif node.type == 'model':
             # No model (a connection without model IDs) runs the one the workflow sets.
             set_input(node, model or None)
-        elif node.type == 'image':
-            image = getattr(payload, 'image', None)
-            if isinstance(image, list):
-                for node_id, value in zip(node.node_ids, image):
+        elif node.type in ('image', 'video', 'audio'):
+            media = getattr(payload, node.type, None)
+            if isinstance(media, list):
+                for node_id, value in zip(node.node_ids, media):
                     workflow[node_id]['inputs'][node.key] = value
+                # Loaders past the files given are dropped with their links, so a workflow can map more
+                # reference slots than a request fills.
+                for node_id in node.node_ids[len(media) :]:
+                    workflow.pop(node_id, None)
+                    for other in workflow.values():
+                        inputs = other.get('inputs') or {}
+                        for key in [k for k, v in inputs.items() if isinstance(v, list) and v[:1] == [node_id]]:
+                            del inputs[key]
             else:
-                set_input(node, image)
+                set_input(node, media)
         elif node.type == 'seed':
             set_input(node, getattr(payload, 'seed', None) or random.randint(0, 1125899906842624))
         elif node.type in WORKFLOW_NODE_INPUT_KEYS:
@@ -223,8 +231,8 @@ async def comfyui_create_image(model: str, payload: ComfyUICreateImageForm, clie
             headers=headers,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
         ) as ws:
-            log.info('WebSocket connection established.')
-            log.info('Sending workflow to WebSocket server.')
+            log.debug('WebSocket connection established.')
+            log.debug('Sending workflow to WebSocket server.')
             log.debug('Workflow: %s', workflow)
             images = await _ws_get_images(ws, workflow, client_id, base_url, api_key)
     except aiohttp.WSServerHandshakeError as e:
@@ -264,8 +272,8 @@ async def comfyui_edit_image(model: str, payload: ComfyUIEditImageForm, client_i
             headers=headers,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
         ) as ws:
-            log.info('WebSocket connection established.')
-            log.info('Sending workflow to WebSocket server.')
+            log.debug('WebSocket connection established.')
+            log.debug('Sending workflow to WebSocket server.')
             log.debug('Workflow: %s', workflow)
             images = await _ws_get_images(ws, workflow, client_id, base_url, api_key)
     except aiohttp.WSServerHandshakeError as e:
@@ -283,7 +291,10 @@ class ComfyUICreateVideoForm(BaseModel):
 
     prompt: str
     negative_prompt: Optional[str] = None
-    image: Optional[str] = None  # starting frame, as a file name uploaded to ComfyUI
+    # Starting frame or reference images, videos and audio, as file names uploaded to ComfyUI.
+    image: Optional[list[str]] = None
+    video: Optional[list[str]] = None
+    audio: Optional[list[str]] = None
     width: Optional[int] = None
     height: Optional[int] = None
     length: Optional[int] = None  # in frames

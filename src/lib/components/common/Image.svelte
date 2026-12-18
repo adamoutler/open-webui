@@ -3,6 +3,7 @@
 	import { safeImageUrl } from '$lib/utils/safeImageUrl';
 
 	import { settings } from '$lib/stores';
+	import { getChatContext } from '$lib/components/chat/context';
 	import ImagePreview from './ImagePreview.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import Photo from '$lib/components/icons/Photo.svelte';
@@ -21,6 +22,13 @@
 
 	/** Called when the image fails to load, e.g. its file has since been deleted. */
 	export let onError: () => void = () => {};
+
+	/** The area marked for an edit, shown tinted over the image. */
+	export let mask = '';
+
+	/** Takes the image with a painted mask; inside a chat it defaults to attaching it to the composer. */
+	export let onEdit: ((file: object, upload: File) => void) | null =
+		getChatContext().editImage ?? null;
 
 	const i18n = getContext('i18n');
 
@@ -45,7 +53,7 @@
 </script>
 
 {#if !failed}
-	<ImagePreview bind:show={showImagePreview} src={_src} {alt} />
+	<ImagePreview bind:show={showImagePreview} src={_src} {alt} {mask} {onEdit} />
 {/if}
 
 <div class=" relative group w-fit flex items-center">
@@ -79,10 +87,18 @@
 				on:error={handleError}
 			/>
 		</button>
+		{#if mask}
+			<img
+				src={mask}
+				alt=""
+				class="{imageClassName} absolute inset-0 size-full opacity-50 pointer-events-none"
+				draggable="false"
+			/>
+		{/if}
 	{/if}
 
 	{#if dismissible}
-		<div class=" absolute -top-1 -right-1">
+		<div class=" absolute -top-1 -end-1">
 			<button
 				aria-label={$i18n.t('Remove image')}
 				class=" bg-base-0 text-base-1000 border border-base-0 rounded-full hover-reveal transition"

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { withListFocus } from '$lib/utils/listFocus';
 	import type { WorkspaceContext } from '$lib/types';
 	import { getPageContext } from '$lib/utils/page';
@@ -7,6 +8,7 @@
 	import CommentsDropdown from '$lib/components/comments/CommentsDropdown.svelte';
 	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
 	let listElement: HTMLElement;
+	let searchInput: HTMLInputElement;
 	let comments: CommentsRequest | null = null;
 	import WorkspaceAccessModal from './common/WorkspaceAccessModal.svelte';
 	let accessModal: WorkspaceAccessModal;
@@ -19,9 +21,9 @@
 
 	dayjs.extend(relativeTime);
 
-	import { onMount, getContext, tick, onDestroy } from 'svelte';
+	import { onMount, getContext, onDestroy } from 'svelte';
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
-	const { workspaceActions, workspaceCounts } = getContext<WorkspaceContext>('workspace');
+	const { workspaceCounts } = getContext<WorkspaceContext>('workspace');
 
 	import { WEBUI_NAME, config, tools as _tools, user } from '$lib/stores';
 
@@ -36,8 +38,15 @@
 		toggleToolById
 	} from '$lib/apis/tools';
 	import { capitalizeFirstLetter } from '$lib/utils';
+	import { WEBUI_BASE_URL } from '$lib/constants';
 
 	import Tooltip from '../common/Tooltip.svelte';
+	import FilterMenu, {
+		workspaceSections,
+		type WorkspaceFilters
+	} from '$lib/components/workspace/common/FilterMenu.svelte';
+	import FilterChips from '$lib/components/workspace/common/FilterChips.svelte';
+	import SplitCreateButton from '$lib/components/common/SplitCreateButton.svelte';
 	import Switch from '../common/Switch.svelte';
 	import ProfilePreview from '$lib/components/channel/Messages/Message/ProfilePreview.svelte';
 	import ProfileImage from '$lib/components/chat/Messages/ProfileImage.svelte';
@@ -49,11 +58,10 @@
 	import Heart from '../icons/Heart.svelte';
 	import DeleteConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import GarbageBin from '../icons/GarbageBin.svelte';
-	import Search from '../icons/Search.svelte';
+	import Icon from '$lib/components/chat/FileNav/Icon.svelte';
 	import Spinner from '../common/Spinner.svelte';
 	import XMark from '../icons/XMark.svelte';
 	import ImportModal from '../ImportModal.svelte';
-	import ViewSelector from './common/ViewSelector.svelte';
 	import CommunityDiscover from './common/CommunityDiscover.svelte';
 	import Badge from '$lib/components/common/Badge.svelte';
 	import ChevronDown from '../icons/ChevronDown.svelte';
@@ -79,9 +87,30 @@
 	let updatingTools: Record<string, boolean> = {};
 	let filteredItems = [];
 
-	let tagsContainerElement: HTMLDivElement;
-	let viewOption = '';
-	$: hasFilters = Boolean(query || viewOption);
+	let filters: WorkspaceFilters = { viewOption: '', permission: '', owners: [], tags: [] };
+	let filterMenu: FilterMenu;
+	// Tools load in full, so their owners come from the list, you first.
+	type Owner = { id: string; name: string };
+	let owners: Owner[] = [];
+	$: owners = [
+		...new Map<string, Owner>(
+			(tools ?? [])
+				.filter((tool) => tool.user)
+				.map((tool) => [
+					tool.user_id,
+					{ id: tool.user_id, name: tool.user.name ?? tool.user.email }
+				])
+		).values()
+	].sort(
+		(a, b) =>
+			Number(a.id !== $user?.id) - Number(b.id !== $user?.id) || a.name.localeCompare(b.name)
+	);
+	$: filterSections = workspaceSections($i18n, $user?.id, filters, owners, null, (change) => {
+		filters = { ...filters, ...change };
+	});
+	$: hasFilters = Boolean(
+		query || filters.viewOption || filters.permission || filters.owners.length
+	);
 
 	let sortKey = 'updated_at';
 	let sortDirection = 'desc';
@@ -94,7 +123,7 @@
 		const previousState = !tool.is_active;
 		updatingTools = { ...updatingTools, [tool.id]: true };
 		try {
-			const updatedTool = await toggleToolById(localStorage.token, tool.id);
+			const updatedTool = await toggleToolById(getAccessToken(), tool.id);
 			tool.is_active = updatedTool.is_active;
 			tool.updated_at = updatedTool.updated_at;
 			tools = tools;
@@ -108,53 +137,51 @@
 		}
 
 		try {
-			_tools.set(await getTools(localStorage.token));
+			_tools.set(await getTools(getAccessToken()));
 		} catch (error) {
 			toast.error(`${error?.detail ?? error}`);
 		}
 	};
 
-	$: if (loaded) {
-		workspaceActions.set([
-			{
-				id: 'tools-new',
-				label: $i18n.t('Create'),
-				href: '/workspace/tools/create'
+	$: createActions = [
+		{
+			id: 'tools-new',
+			label: $i18n.t('Create'),
+			href: '/workspace/tools/create'
+		},
+		{
+			id: 'tools-import-link',
+			label: $i18n.t('Import from URL'),
+			onClick: () => {
+				showImportModal = true;
 			},
-			{
-				id: 'tools-import-link',
-				label: $i18n.t('Import from URL'),
-				onClick: () => {
-					showImportModal = true;
-				},
-				visible: $user?.role === 'admin'
-			},
-			{
-				id: 'tools-import',
-				label: $i18n.t('Import JSON'),
-				onClick: () => toolsImportInputElement?.click(),
-				visible: $user?.role === 'admin' || $user?.permissions?.workspace?.tools_import
-			},
-			{
-				id: 'tools-export',
-				label: $i18n.t('Export JSON'),
-				onClick: async () => {
-					const _tools = await exportTools(localStorage.token).catch((error) => {
-						toast.error(`${error}`);
-						return null;
-					});
+			visible: $user?.role === 'admin'
+		},
+		{
+			id: 'tools-import',
+			label: $i18n.t('Import JSON'),
+			onClick: () => toolsImportInputElement?.click(),
+			visible: $user?.role === 'admin' || $user?.permissions?.workspace?.tools_import
+		},
+		{
+			id: 'tools-export',
+			label: $i18n.t('Export JSON'),
+			onClick: async () => {
+				const _tools = await exportTools(getAccessToken()).catch((error) => {
+					toast.error(`${error}`);
+					return null;
+				});
 
-					if (_tools) {
-						let blob = new Blob([JSON.stringify(_tools)], {
-							type: 'application/json'
-						});
-						saveAs(blob, `tools-export-${Date.now()}.json`);
-					}
-				},
-				visible: $user?.role === 'admin' || $user?.permissions?.workspace?.tools_export
-			}
-		]);
-	}
+				if (_tools) {
+					let blob = new Blob([JSON.stringify(_tools)], {
+						type: 'application/json'
+					});
+					saveAs(blob, `tools-export-${Date.now()}.json`);
+				}
+			},
+			visible: $user?.role === 'admin' || $user?.permissions?.workspace?.tools_export
+		}
+	];
 
 	const handleSearchInput = () => {
 		clearTimeout(searchDebounceTimer);
@@ -163,18 +190,13 @@
 		}, 300);
 	};
 
-	$: if (
-		tools &&
-		viewOption !== undefined &&
-		sortKey !== undefined &&
-		sortDirection !== undefined
-	) {
+	$: if (tools && filters !== undefined && sortKey !== undefined && sortDirection !== undefined) {
 		setFilteredItems();
 	}
 
 	const setFilteredItems = () => {
 		const filtered = tools.filter((t) => {
-			if (query === '' && viewOption === '') return true;
+			const { viewOption, permission, owners: ownerIds } = filters;
 			const lowerQuery = query.toLowerCase();
 			return (
 				((t.name || '').toLowerCase().includes(lowerQuery) ||
@@ -184,7 +206,9 @@
 					(t.user?.email || '').toLowerCase().includes(lowerQuery)) && // Search by user email
 				(viewOption === '' ||
 					(viewOption === 'created' && t.user_id === $user?.id) ||
-					(viewOption === 'shared' && t.user_id !== $user?.id))
+					(viewOption === 'shared' && t.user_id !== $user?.id)) &&
+				(permission === '' || (permission === 'write') === Boolean(t.write_access)) &&
+				(ownerIds.length === 0 || ownerIds.includes(t.user_id))
 			);
 		});
 
@@ -219,7 +243,7 @@
 	};
 
 	const shareHandler = async (tool) => {
-		const item = await getToolById(localStorage.token, tool.id).catch((error) => {
+		const item = await getToolById(getAccessToken(), tool.id).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -246,7 +270,7 @@
 	};
 
 	const cloneHandler = async (tool) => {
-		const _tool = await getToolById(localStorage.token, tool.id).catch((error) => {
+		const _tool = await getToolById(getAccessToken(), tool.id).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -262,7 +286,7 @@
 	};
 
 	const exportHandler = async (tool) => {
-		const _tool = await getToolById(localStorage.token, tool.id).catch((error) => {
+		const _tool = await getToolById(getAccessToken(), tool.id).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -276,7 +300,7 @@
 	};
 
 	const deleteHandler = async (tool) => {
-		const res = await deleteToolById(localStorage.token, tool.id).catch((error) => {
+		const res = await deleteToolById(getAccessToken(), tool.id).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -288,12 +312,12 @@
 	};
 
 	const init = async () => {
-		tools = await getToolList(localStorage.token);
-		_tools.set(await getTools(localStorage.token));
+		tools = await getToolList(getAccessToken());
+		_tools.set(await getTools(getAccessToken()));
 	};
 
 	onMount(async () => {
-		viewOption = localStorage?.workspaceViewOption || '';
+		filters = { ...filters, viewOption: localStorage?.workspaceViewOption || '' };
 		await init();
 		loaded = true;
 
@@ -359,7 +383,7 @@
 		goto('/workspace/tools/create');
 	}}
 	loadUrlHandler={async (url) => {
-		return await loadToolByUrl(localStorage.token, url);
+		return await loadToolByUrl(getAccessToken(), url);
 	}}
 	successMessage={$i18n.t('Tool imported successfully')}
 />
@@ -379,13 +403,24 @@
 	/>
 
 	<div bind:this={listElement} class="space-y-0">
-		<div class="flex h-8 w-full items-center gap-2">
-			<div class="flex min-w-0 flex-1">
-				<div class=" self-center ml-1 mr-3">
-					<Search className="size-3.5" />
-				</div>
+		<div class="flex h-8 w-full items-center gap-2 pb-1">
+			<div class="sr-only" aria-live="polite" aria-atomic="true">
+				{#if hasFilters && tools !== null}
+					{filteredItems.length === 0
+						? $i18n.t('No tools found')
+						: filteredItems.length === 1
+							? $i18n.t('1 item')
+							: $i18n.t('{{count}} items', { count: filteredItems.length })}
+				{/if}
+			</div>
+			<!-- The same search as the Tasks and Chats lists. -->
+			<label
+				class="flex h-full min-w-0 flex-1 items-center gap-2 px-1 text-base-400 dark:text-base-500"
+			>
+				<Icon name="search" class="size-3.5 shrink-0" />
 				<input
-					class=" w-full text-sm pr-4 py-1 rounded-r-xl outline-hidden bg-transparent"
+					bind:this={searchInput}
+					class="min-w-0 flex-1 bg-transparent text-[0.8125rem] text-base-800 outline-hidden placeholder:text-base-400 dark:text-base-100 dark:placeholder:text-base-500"
 					data-focus-fallback
 					bind:value={query}
 					on:input={handleSearchInput}
@@ -393,54 +428,41 @@
 					placeholder={$i18n.t('Search Tools')}
 				/>
 				{#if query}
-					<div class="self-center pl-1.5 translate-y-[0.5px] rounded-l-xl bg-transparent">
-						<button
-							class="py-0.5 rounded-full transition hover:text-base-900 dark:hover:text-base-100 text-base-500 dark:text-base-400 px-0"
-							aria-label={$i18n.t('Clear search')}
-							on:click={() => {
-								query = '';
-								handleSearchInput();
-							}}
-						>
-							<XMark className="size-3" strokeWidth="2" />
-						</button>
-					</div>
-				{/if}
-			</div>
-
-			<div
-				class="flex max-w-[55%] shrink-0 overflow-x-auto scrollbar-none"
-				bind:this={tagsContainerElement}
-				on:wheel={(e) => {
-					if (e.deltaY !== 0) {
-						e.preventDefault();
-						e.currentTarget.scrollLeft += e.deltaY;
-					}
-				}}
-			>
-				<div
-					class="flex w-fit gap-0.5 text-center text-sm rounded-full bg-transparent whitespace-nowrap"
-				>
-					<ViewSelector
-						bind:value={viewOption}
-						align="end"
-						onChange={async (value) => {
-							localStorage.workspaceViewOption = value;
-
-							await tick();
+					<button
+						type="button"
+						class="flex size-4 shrink-0 items-center justify-center rounded-full hover:text-base-700 dark:hover:text-base-200"
+						aria-label={$i18n.t('Clear search')}
+						on:mousedown|preventDefault
+						on:click={() => {
+							query = '';
+							handleSearchInput();
+							searchInput?.focus();
 						}}
-					/>
-				</div>
+					>
+						<XMark className="size-3" strokeWidth="2" />
+					</button>
+				{/if}
+			</label>
+
+			<div class="flex shrink-0 items-center gap-1">
+				<FilterMenu bind:this={filterMenu} sections={filterSections} />
+				<SplitCreateButton actions={createActions} />
 			</div>
 		</div>
+
+		<FilterChips
+			sections={filterSections}
+			onOpen={() => filterMenu?.open()}
+			onClear={() => filterMenu?.focus()}
+		/>
 
 		{#if (filteredItems ?? []).length !== 0}
 			<div class="@container">
 				<div
-					class="grid grid-cols-[minmax(0,1fr)_9rem_8rem_9.5rem] items-center gap-x-4 px-2 @max-[48rem]:grid-cols-[minmax(0,1fr)_7rem_9.5rem] @max-[48rem]:gap-x-3 @max-[36rem]:grid-cols-[minmax(0,1fr)_9.5rem] @max-[36rem]:gap-x-2 min-h-6 text-xs text-base-500 dark:text-base-400"
+					class="grid grid-cols-[minmax(0,1fr)_9rem_8rem_9.5rem] items-center gap-x-4 px-2 @max-[48rem]:grid-cols-[minmax(0,1fr)_7rem_9.5rem] @max-[48rem]:gap-x-3 @max-[36rem]:grid-cols-[minmax(0,1fr)_auto] @max-[36rem]:gap-x-2 min-h-6 text-xs text-base-500 dark:text-base-400"
 				>
 					<button
-						class="flex min-w-0 flex-1 items-center gap-1 py-0.5 text-left"
+						class="flex min-w-0 flex-1 items-center gap-1 py-0.5 text-start"
 						type="button"
 						on:click={() => setSortKey('name')}
 					>
@@ -457,7 +479,7 @@
 					<div class="@max-[48rem]:hidden">{$i18n.t('Owner')}</div>
 
 					<button
-						class="@max-[36rem]:hidden flex min-w-0 items-center gap-1 py-0.5 text-left"
+						class="@max-[36rem]:hidden flex min-w-0 items-center gap-1 py-0.5 text-start"
 						type="button"
 						on:click={() => setSortKey('updated_at')}
 					>
@@ -476,7 +498,7 @@
 				<div class="grid gap-y-0.5">
 					{#each filteredItems as tool}
 						<div
-							class="grid grid-cols-[minmax(0,1fr)_9rem_8rem_9.5rem] items-center gap-x-4 px-2 @max-[48rem]:grid-cols-[minmax(0,1fr)_7rem_9.5rem] @max-[48rem]:gap-x-3 @max-[36rem]:grid-cols-[minmax(0,1fr)_9.5rem] @max-[36rem]:gap-x-2 min-h-12 rounded-lg py-1.5 hover:bg-base-1000/[0.03] dark:hover:bg-base-0/[0.03] group text-left {tool.write_access
+							class="grid grid-cols-[minmax(0,1fr)_9rem_8rem_9.5rem] items-center gap-x-4 px-2 @max-[48rem]:grid-cols-[minmax(0,1fr)_7rem_9.5rem] @max-[48rem]:gap-x-3 @max-[36rem]:grid-cols-[minmax(0,1fr)_auto] @max-[36rem]:gap-x-2 min-h-12 rounded-lg py-1.5 hover:bg-base-1000/[0.03] dark:hover:bg-base-0/[0.03] group text-start {tool.write_access
 								? 'cursor-pointer'
 								: ''}"
 							role="presentation"
@@ -485,7 +507,20 @@
 								openTool(tool);
 							}}
 						>
-							<div class="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+							<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+								<img
+									src={tool.meta?.profile_image_url
+										? tool.meta.profile_image_url.startsWith('/')
+											? `${WEBUI_BASE_URL}${tool.meta.profile_image_url}`
+											: tool.meta.profile_image_url
+										: `${WEBUI_BASE_URL}/static/favicon.png`}
+									alt=""
+									class="size-7 shrink-0 rounded-lg object-cover {tool.is_active
+										? ''
+										: 'opacity-50'}"
+									loading="lazy"
+									decoding="async"
+								/>
 								<div class="flex min-w-0 flex-1 flex-col overflow-hidden">
 									<div class="flex min-w-0 items-center gap-2 overflow-hidden">
 										<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
@@ -670,7 +705,7 @@
 													class="flex size-6 items-center justify-center rounded-lg text-base-400 transition dark:text-base-500"
 													type="button"
 													data-focus-row={tool.id}
-													aria-label={$i18n.t('Tool Menu')}
+													aria-label={$i18n.t('More')}
 													on:click={(e) => {
 														e.preventDefault();
 														e.stopPropagation();
@@ -777,14 +812,16 @@
 				const _tools = JSON.parse(event.target.result);
 				console.log(_tools);
 
+				let imported = false;
 				for (const tool of _tools) {
-					const res = await createNewTool(localStorage.token, tool).catch((error) => {
+					const res = await createNewTool(getAccessToken(), tool).catch((error) => {
 						toast.error(`${error}`);
 						return null;
 					});
+					if (res) imported = true;
 				}
 
-				toast.success($i18n.t('Tool imported successfully'));
+				if (imported) toast.success($i18n.t('Tool imported successfully'));
 				await init();
 				importFiles = null;
 				toolsImportInputElement.value = '';
@@ -797,7 +834,7 @@
 			<div class=" bg-yellow-500/20 text-yellow-700 dark:text-yellow-200 rounded-lg px-4 py-3">
 				<div>{$i18n.t('Please carefully review the following warnings:')}</div>
 
-				<ul class=" mt-1 list-disc pl-4 text-xs">
+				<ul class=" mt-1 list-disc ps-4 text-xs">
 					<li>
 						{$i18n.t('Tools have a function calling system that allows arbitrary code execution.')}.
 					</li>

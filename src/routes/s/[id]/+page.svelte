@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { hasSession, getAccessToken } from '$lib/stores/session';
 	import { onMount, tick, getContext } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
@@ -71,7 +72,7 @@
 				await tick();
 				await messagesComponent?.scrollToMessage(target);
 			} else messagesComponent?.scrollToBottom();
-		} else if (localStorage.token) {
+		} else if (hasSession()) {
 			await goto('/');
 		} else {
 			await goto(`/auth?redirect=${encodeURIComponent($page.url.pathname)}`);
@@ -79,11 +80,11 @@
 	};
 
 	const loadSharedChat = async () => {
-		const token = localStorage.token ?? '';
+		const token = getAccessToken() ?? '';
 		const shareId = $page.params.id;
 		if (!shareId) return null;
 
-		const userSettings = token
+		const userSettings = hasSession()
 			? await getUserSettings(token).catch((error) => {
 					console.error(error);
 					return null;
@@ -105,14 +106,13 @@
 		}
 
 		await models.set(
-			token
+			hasSession()
 				? await getModels(token).catch((error) => {
 						console.error(error);
 						return [];
 					})
 				: []
 		);
-		await chatId.set(shareId);
 		chat = await getChatByShareId(token, shareId).catch(() => null);
 
 		if (chat?.write_access && chat.id !== shareId) {
@@ -120,8 +120,10 @@
 			return true;
 		}
 
+		await chatId.set(shareId);
+
 		if (chat) {
-			user = token
+			user = hasSession()
 				? await getUserInfoById(token, chat.user_id).catch((error) => {
 						console.error(error);
 						return null;
@@ -163,21 +165,17 @@
 		const shareId = $page.params.id;
 		if (!canClone || !shareId || forking) return;
 		forking = true;
-		const toastId = toast.loading($i18n.t('Forking chat...'));
+		const toastId = toast.loading($i18n.t('Forking chat...'), { duration: Infinity });
 		try {
-			const result = await forkChatById(
-				localStorage.token,
-				shareId,
-				messageId ?? history.currentId
-			);
+			const result = await forkChatById(getAccessToken(), shareId, messageId ?? history.currentId);
 			if (result?.id) {
 				await goto(`/c/${result.id}`);
-				toast.success($i18n.t('Chat forked'), { id: toastId });
+				toast.success($i18n.t('Chat forked'), { id: toastId, duration: 4000 });
 			} else {
-				toast.error($i18n.t('Failed to fork chat'), { id: toastId });
+				toast.error($i18n.t('Failed to fork chat'), { id: toastId, duration: 4000 });
 			}
 		} catch (error) {
-			toast.error(`${error}`, { id: toastId });
+			toast.error(`${error}`, { id: toastId, duration: 4000 });
 		} finally {
 			forking = false;
 		}
@@ -191,7 +189,7 @@
 
 		if (!chat) return;
 
-		const res = await cloneSharedChatById(localStorage.token, chat.id).catch((error) => {
+		const res = await cloneSharedChatById(getAccessToken(), chat.id).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});

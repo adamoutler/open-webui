@@ -26,7 +26,7 @@
 	className="h-full bg-base-0 dark:bg-base-900"
 	bind:show
 >
-	<div class="absolute top-0 right-0 p-5">
+	<div class="absolute top-0 end-0 p-5">
 		<button
 			aria-label={$i18n.t('Close')}
 			class="self-center dark:text-base-0"
@@ -107,28 +107,8 @@
 								aria-label={$i18n.t('Voice Input')}
 								class=" p-2 bg-base-50 text-base-700 dark:bg-base-700 dark:text-base-0 transition rounded-full"
 								type="button"
-								on:click={async () => {
-									try {
-										let stream = await navigator.mediaDevices
-											.getUserMedia({ audio: true })
-											.catch(function (err) {
-												toast.error(
-													$i18n.t(`Permission denied when accessing microphone: {{error}}`, {
-														error: err
-													})
-												);
-												return null;
-											});
-
-										if (stream) {
-											voiceInput = true;
-											const tracks = stream.getTracks();
-											tracks.forEach((track) => track.stop());
-										}
-										stream = null;
-									} catch {
-										toast.error($i18n.t('Permission denied when accessing microphone'));
-									}
+								on:click={() => {
+									voiceInput = true;
 								}}
 							>
 								<MicSolid className="size-5" />

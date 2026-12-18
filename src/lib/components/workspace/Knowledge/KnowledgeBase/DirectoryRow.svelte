@@ -7,6 +7,7 @@
 	dayjs.extend(relativeTime);
 
 	import { getContext } from 'svelte';
+	import { settings } from '$lib/stores';
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
@@ -113,7 +114,7 @@
 	</div>
 
 	<button
-		class="relative flex items-center gap-1 rounded-xl p-2 text-left flex-1 justify-between"
+		class="relative flex items-center gap-1 rounded-xl p-2 text-start flex-1 justify-between"
 		type="button"
 		on:click={() => {
 			if (editing) return;
@@ -169,7 +170,9 @@
 		<div class="flex items-center">
 			<Dropdown closeOnSelect align="end" sideOffset={4}>
 				<button
-					class="p-1 rounded-full hover:bg-base-100 dark:hover:bg-base-850 transition"
+					class="{($settings?.highContrastMode ?? false)
+						? 'flex size-6 items-center justify-center'
+						: 'p-1'} rounded-full hover:bg-base-100 dark:hover:bg-base-850 transition"
 					type="button"
 				>
 					<EllipsisHorizontal className="size-3.5" />

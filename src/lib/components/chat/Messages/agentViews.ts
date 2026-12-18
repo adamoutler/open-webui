@@ -1,16 +1,26 @@
 import { structuredPatch as diffTexts } from 'diff';
 
+import { isMachineRef } from '$lib/utils/machines';
+
 import type { OutputItem } from './structuredOutput';
 
 // Terminal agents (Claude Code, Codex, ACP, Pi) keep each tool's own event in `provider_data`.
 export type AgentView =
-	| { kind: 'command'; command: string; output: string; exitCode?: number | null }
+	| {
+			kind: 'command';
+			command: string;
+			output: string;
+			exitCode?: number | null;
+			// A command still running when its call returned, on this machine, from this output offset.
+			background?: { processId: string; machineId: string; offset: number };
+	  }
 	| { kind: 'edit'; files: { path: string; diff: string }[] }
 	| { kind: 'read'; paths: string[]; output: string }
 	| { kind: 'search'; query: string; output: string }
 	| { kind: 'list'; path: string; output: string }
 	| { kind: 'web'; query: string; output: string }
-	| { kind: 'fetch'; url: string; output: string };
+	| { kind: 'fetch'; url: string; output: string }
+	| { kind: 'program'; code: string; output: string; error: string };
 
 // Provider events are untyped JSON; read them through these.
 type Data = Record<string, unknown>;
@@ -284,8 +294,8 @@ const lines = (entries: Data[], line: (entry: Data) => string) =>
 
 const pathOf = (entry: Data) => str(entry.relative_path ?? entry.path ?? entry.name ?? entry.file);
 
-// Open WebUI's own Open Terminal tools, by name. Each finished result must have the shape
-// Open Terminal returns, so a different tool with the same name keeps the generic card.
+// Open WebUI's own Open Terminal tools and run_program, by name. Each finished result must have
+// the shape they return, so a different tool with the same name keeps the generic card.
 export function terminalView(item: OutputItem, result: string): AgentView | null {
 	if (item.type !== 'function_call' || item.provider_data || item.native) return null;
 	const args = parseObject(item.arguments);
@@ -306,7 +316,15 @@ export function terminalView(item: OutputItem, result: string): AgentView | null
 				output: list(data.output)
 					.map((entry) => str(entry.data))
 					.join(''),
-				exitCode: exitCode(data.exit_code)
+				exitCode: exitCode(data.exit_code),
+				background:
+					data.status === 'running' && isMachineRef(item.tool_id)
+						? {
+								processId: str(data.id),
+								machineId: item.tool_id.replace(/^(machine|terminal):/, ''),
+								offset: typeof data.next_offset === 'number' ? data.next_offset : 0
+							}
+						: undefined
 			};
 		}
 		case 'read_file':
@@ -358,6 +376,22 @@ export function terminalView(item: OutputItem, result: string): AgentView | null
 					: patch(path, '', str(args.content), true);
 			return { kind: 'edit', files: [{ path, diff }] };
 		}
+		case 'run_program': {
+			const code = str(args.code);
+			if (!code || !shaped('stdout', 'error')) return null;
+			// What the program printed, then what it returned.
+			const output = [
+				str(data.stdout).replace(/\n$/, ''),
+				typeof data.result === 'string'
+					? data.result
+					: data.result != null
+						? JSON.stringify(data.result, null, 2)
+						: ''
+			]
+				.filter(Boolean)
+				.join('\n');
+			return { kind: 'program', code, output, error: str(data.stderr ?? data.error) };
+		}
 		case 'replace_file_content': {
 			if (!path || !shaped('size')) return null;
 			const finished = str(data.patch);
@@ -397,6 +431,8 @@ export const agentViewName = (view: AgentView) => {
 			return view.path;
 		case 'fetch':
 			return view.url;
+		case 'program':
+			return 'run_program';
 	}
 };
 

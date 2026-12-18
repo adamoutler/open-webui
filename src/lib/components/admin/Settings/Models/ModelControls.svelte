@@ -5,6 +5,7 @@
 	// @ts-expect-error The existing SortableJS dependency does not ship declarations.
 	import Sortable from 'sortablejs';
 	import type { ModelControl } from '$lib/apis';
+	import { mobile } from '$lib/stores';
 	import CustomParams from '$lib/components/chat/Settings/Advanced/CustomParams.svelte';
 	import Modal from '$lib/components/common/Modal.svelte';
 	import NativeSelect from '$lib/components/common/NativeSelect.svelte';
@@ -40,7 +41,9 @@
 		while (key in items) key = `${base}_${index++}`;
 		return key;
 	};
-	const focus = (node: HTMLInputElement) => node.focus();
+	const focus = (node: HTMLInputElement) => {
+		if (!$mobile) node.focus();
+	};
 	const addOption = () => {
 		options = [...options, { id: uuidv4(), label: '', params: { '': '' } }];
 	};
@@ -57,8 +60,10 @@
 			label: option.label,
 			params: structuredClone(option.params ?? {})
 		}));
-		if (!options.length) addOption();
 		show = true;
+		await tick();
+		if (!options.length) addOption();
+		if ($mobile) return;
 		await tick();
 		nameInput?.focus();
 	};
@@ -138,7 +143,7 @@
 	<div
 		class="grid grid-cols-[7rem_minmax(0,1fr)_auto] items-center gap-2 px-1 py-1.5 text-xs sm:grid-cols-[8rem_minmax(0,1fr)_auto]"
 	>
-		<span class="text-xs font-normal text-base-600 dark:text-base-400"
+		<span class="text-xs font-normal text-base-800 dark:text-base-200"
 			><ModelSettingsLabel
 				label={$i18n.t('Model controls')}
 				description={$i18n.t('Let people choose approved parameter presets in chat.')}
@@ -171,13 +176,13 @@
 				>
 				<button
 					type="button"
-					class="flex min-w-0 flex-1 items-center justify-between gap-3 py-1 text-left text-[0.8125rem] font-normal text-base-900 dark:text-base-100"
+					class="flex min-w-0 flex-1 items-center justify-between gap-3 py-1 text-start text-[0.8125rem] font-normal text-base-900 dark:text-base-100"
 					aria-label={`${$i18n.t('Edit')} ${control.label}`}
 					on:click={() => edit(key)}
 				>
 					<span class="truncate">{control.label}</span>
 					<span class="flex min-w-0 items-center gap-3 text-xs">
-						<span class="truncate text-base-400 dark:text-base-600"
+						<span class="truncate text-base-500 dark:text-base-400"
 							>{$i18n.t('Default option')}: {control.options[control.default ?? '']?.label ??
 								$i18n.t('None')}</span
 						>
@@ -186,7 +191,7 @@
 				</button>
 				<button
 					type="button"
-					class="ml-2 flex shrink-0 items-center justify-center rounded text-base-400 transition hover:text-base-700 dark:text-base-500 dark:hover:text-base-300"
+					class="ms-2 flex shrink-0 items-center justify-center rounded text-base-400 transition hover:text-base-700 dark:text-base-500 dark:hover:text-base-300"
 					aria-label={`${$i18n.t('Remove')} ${control.label}`}
 					on:click={() => {
 						delete controls?.[key];
@@ -218,7 +223,7 @@
 		<form class="space-y-2.5" on:submit|preventDefault|stopPropagation={apply}>
 			<div class="grid grid-cols-[minmax(0,1fr)_minmax(0,8rem)] gap-4">
 				<label class="block min-w-0 text-xs leading-4">
-					<span class="text-xs font-normal text-base-600 dark:text-base-400">{$i18n.t('Name')}</span
+					<span class="text-xs font-normal text-base-800 dark:text-base-200">{$i18n.t('Name')}</span
 					>
 					<input
 						bind:this={nameInput}
@@ -230,7 +235,7 @@
 					/>
 				</label>
 				<label class="block min-w-0 text-xs leading-4">
-					<span class="text-xs font-normal text-base-600 dark:text-base-400"
+					<span class="text-xs font-normal text-base-800 dark:text-base-200"
 						>{$i18n.t('Default option')}</span
 					>
 					<NativeSelect
@@ -247,13 +252,13 @@
 				</label>
 			</div>
 			<label class="block text-xs leading-4">
-				<span class="text-xs font-normal text-base-600 dark:text-base-400"
+				<span class="text-xs font-normal text-base-800 dark:text-base-200"
 					>{$i18n.t('Description')}</span
 				>
 				<input class={inputClass} placeholder={$i18n.t('Optional')} bind:value={description} />
 			</label>
 			<div class="flex items-center justify-between">
-				<span class="text-xs font-normal text-base-600 dark:text-base-400"
+				<span class="text-xs font-normal text-base-800 dark:text-base-200"
 					>{$i18n.t('Display')}</span
 				>
 				<div class="flex gap-1">
@@ -272,7 +277,7 @@
 				</div>
 			</div>
 			<div>
-				<span class="text-xs font-normal text-base-600 dark:text-base-400"
+				<span class="text-xs font-normal text-base-800 dark:text-base-200"
 					>{$i18n.t('Options')}</span
 				>
 				<div class="divide-y divide-base-100/60 dark:divide-base-850/60" use:sortable={moveOption}>
@@ -305,7 +310,7 @@
 									}}><XMark className="size-3" /></button
 								>
 							</div>
-							<div class="pl-8"><CustomParams compact bind:value={option.params} /></div>
+							<div class="ps-8"><CustomParams compact bind:value={option.params} /></div>
 						</div>
 					{/each}
 				</div>

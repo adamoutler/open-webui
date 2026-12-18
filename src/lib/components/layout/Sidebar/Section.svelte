@@ -45,6 +45,7 @@
 		editing = false;
 		const next = nameDraft.trim();
 		if (next && next !== name) onRename?.(next);
+		dispatch('renameEnd');
 	};
 
 	let sectionElement: HTMLDivElement;
@@ -154,13 +155,13 @@
 			<Collapsible bind:open className="w-full" buttonClassName="w-full" onChange={setOpen}>
 				<!-- svelte-ignore a11y-no-static-element-interactions -->
 				<div
-					class="flex items-center justify-between h-6 w-full pl-3.5 pr-1.5 shrink-0"
+					class="flex items-center justify-between h-6 w-full ps-3.5 pe-1.5 shrink-0"
 					data-section-handle={sortHandle ? '' : undefined}
 					draggable={onHeadingDragStart && !editing ? 'true' : undefined}
 					on:dragstart={(e) => onHeadingDragStart?.(e)}
 					on:dragend={() => onHeadingDragEnd?.()}
 				>
-					<h2 class="flex flex-1 h-full">
+					<h2 class="flex min-w-0 flex-1 h-full">
 						{#if editing}
 							<!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
 							<div class="contents" on:click={(e) => e.stopPropagation()}>
@@ -170,6 +171,7 @@
 									class="flex-1 h-full min-w-0 bg-transparent text-xs text-base-500 dark:text-base-400 outline-hidden"
 									on:blur={saveRename}
 									on:keydown={(e) => {
+										if (e.isComposing || e.keyCode === 229) return;
 										if (e.key === 'Enter') e.currentTarget.blur();
 										if (e.key === 'Escape') {
 											nameDraft = name;
@@ -181,14 +183,14 @@
 						{:else}
 							<button
 								type="button"
-								class="group flex flex-1 h-full items-center gap-1 text-left text-xs text-base-400 hover:text-base-500 dark:text-base-500 dark:hover:text-base-400 transition-colors duration-100 {buttonClassName}"
+								class="group flex min-w-0 flex-1 h-full items-center gap-1 text-start text-xs text-base-400 hover:text-base-500 dark:text-base-500 dark:hover:text-base-400 transition-colors duration-100 {buttonClassName}"
 								id="{id}-button"
 								aria-expanded={open}
 								aria-controls="{id}-content"
 							>
-								<span>{name}</span>
+								<span class="truncate">{name}</span>
 								<span
-									class="flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-all duration-100"
+									class="flex shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-all duration-100"
 									style="transform: rotate({open ? '90deg' : '0deg'})"
 								>
 									<ChevronRight className="size-[0.6875rem]" />

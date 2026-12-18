@@ -34,11 +34,13 @@
 	let lastEnabled: boolean | null = null;
 
 	$: panelWidth = width || 245;
-	$: openingSign = side === 'left' ? 1 : -1;
+	// `side` is the logical side (left = start); RTL layouts put it on the other screen edge.
+	const openingSign = () =>
+		(side === 'left') === (document.documentElement.dir !== 'rtl') ? 1 : -1;
 	$: progress = enabled ? Math.max(0, Math.min(1, swipeProgress)) : 1;
 	$: visible = open || (enabled && mounted);
 	$: panelStyle = enabled
-		? `transform: translateX(${(progress - 1) * 100 * openingSign}%); transition: ${
+		? `transform: translateX(${(progress - 1) * 100 * openingSign()}%); transition: ${
 				settling ? `transform ${SETTLE_MS}ms cubic-bezier(0.22, 1, 0.36, 1)` : 'none'
 			};`
 		: '';
@@ -69,11 +71,14 @@
 
 	const shouldSkipSwipe = (target: EventTarget | null) => {
 		if (!(target instanceof Element)) return true;
+		const editable = target.closest('[contenteditable="true"], .cm-editor');
 		const modal = target.closest('.modal, [role="dialog"]');
 		return (
 			!!target.closest(
-				'input, textarea, select, [role="menu"], [role="listbox"], [role="slider"], [contenteditable="true"], [data-sidebar-no-gesture], [data-swipe-no-gesture], .svelte-flow, .cm-editor'
-			) || !!(modal && (!open || modal.getAttribute('data-swipe-panel') !== side))
+				'input, textarea, select, [role="menu"], [role="listbox"], [role="slider"], [data-sidebar-no-gesture], [data-swipe-no-gesture], .svelte-flow'
+			) ||
+			!!(editable && editable.contains(document.activeElement)) ||
+			!!(modal && (!open || modal.getAttribute('data-swipe-panel') !== side))
 		);
 	};
 
@@ -159,8 +164,10 @@
 			swipeProgress = 0;
 			settling = false;
 			settleFrame = requestAnimationFrame(() => {
-				settleFrame = null;
-				settle();
+				settleFrame = requestAnimationFrame(() => {
+					settleFrame = null;
+					settle();
+				});
 			});
 			return;
 		}
@@ -169,6 +176,9 @@
 	};
 
 	const resetSwipe = () => {
+		window.removeEventListener('touchmove', onTouchMove);
+		window.removeEventListener('touchend', onTouchEnd);
+		window.removeEventListener('touchcancel', onTouchCancel);
 		active = false;
 		locked = false;
 		direction = null;
@@ -186,6 +196,7 @@
 		if (
 			!enabled ||
 			blocked ||
+			e.defaultPrevented ||
 			e.touches.length !== 1 ||
 			shouldSkipSwipe(e.target) ||
 			hasTextSelection()
@@ -198,7 +209,7 @@
 
 		if (!open) {
 			if (
-				(side === 'left' ? x < UNSAFE_EDGE : x > window.innerWidth - UNSAFE_EDGE) ||
+				(openingSign() === 1 ? x < UNSAFE_EDGE : x > window.innerWidth - UNSAFE_EDGE) ||
 				(startTarget && !(e.target instanceof Element && e.target.closest(startTarget)))
 			) {
 				return;
@@ -222,6 +233,9 @@
 		lastX = x;
 		lastTime = e.timeStamp;
 		velocity = 0;
+		window.addEventListener('touchmove', onTouchMove, { passive: false });
+		window.addEventListener('touchend', onTouchEnd);
+		window.addEventListener('touchcancel', onTouchCancel);
 	};
 
 	const onTouchMove = (e: TouchEvent) => {
@@ -235,13 +249,13 @@
 
 		const touch = e.touches[0];
 		const dx = touch.clientX - startX;
-		const openingDelta = dx * openingSign;
+		const openingDelta = dx * openingSign();
 		const dy = touch.clientY - startY;
 		const absX = Math.abs(dx);
 		const absY = Math.abs(dy);
 
 		if (!locked) {
-			if (hasTextSelection()) {
+			if (e.defaultPrevented || hasTextSelection()) {
 				cancelSwipe();
 				return;
 			}
@@ -273,7 +287,7 @@
 
 		const now = e.timeStamp;
 		const elapsed = Math.max(1, now - lastTime);
-		velocity = ((touch.clientX - lastX) * openingSign) / elapsed;
+		velocity = ((touch.clientX - lastX) * openingSign()) / elapsed;
 		lastX = touch.clientX;
 		lastTime = now;
 
@@ -311,9 +325,6 @@
 
 	onMount(() => {
 		window.addEventListener('touchstart', onTouchStart, { passive: true });
-		window.addEventListener('touchmove', onTouchMove, { passive: false });
-		window.addEventListener('touchend', onTouchEnd);
-		window.addEventListener('touchcancel', onTouchCancel);
 	});
 
 	onDestroy(() => {

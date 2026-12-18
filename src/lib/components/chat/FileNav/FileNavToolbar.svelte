@@ -25,6 +25,7 @@
 	export let onViewModeChange: (mode: 'grid' | 'list') => void = () => {};
 
 	export let onNavigate: (path: string) => void = () => {};
+	export let onGoToPath: ((path: string) => void) | null = null;
 	export let listFolders: ((path: string) => Promise<string[]>) | null = null;
 	export let onRefresh: () => void = () => {};
 	export let showSearch = false;
@@ -83,7 +84,7 @@
 
 	const goToPath = () => {
 		typingPath = false;
-		if (pathInput.value.trim()) onNavigate(resolve(pathInput.value));
+		if (pathInput.value.trim()) (onGoToPath ?? onNavigate)(resolve(pathInput.value));
 	};
 
 	// Tab / Shift+Tab cycle through the folders matching the last name typed
@@ -143,7 +144,7 @@
 				disabled={!canGoBack}
 				aria-label={$i18n.t('Back')}
 			>
-				<Icon name="chevron-left" size={11} strokeWidth={1.5} />
+				<Icon name="chevron-left" class="size-2.75" strokeWidth={1.5} />
 			</button>
 		</Tooltip>
 
@@ -158,7 +159,7 @@
 				disabled={!canGoForward}
 				aria-label={$i18n.t('Forward')}
 			>
-				<Icon name="chevron-right" size={11} strokeWidth={1.5} />
+				<Icon name="chevron-right" class="size-2.75" strokeWidth={1.5} />
 			</button>
 		</Tooltip>
 	</div>
@@ -167,12 +168,13 @@
 		<input
 			bind:this={pathInput}
 			value={selectedFile ?? breadcrumbs.at(-1)?.path ?? ''}
-			readonly={!!selectedFile}
+			readonly={!!selectedFile && !onGoToPath}
 			class="min-w-0 flex-1 bg-transparent text-xs text-base-800 outline-hidden dark:text-base-200"
 			aria-label={$i18n.t('Path')}
 			on:keydown={(e) => {
-				if (selectedFile && e.key !== 'Escape') return;
-				if (e.key === 'Enter' && !e.isComposing) {
+				if (e.isComposing || e.keyCode === 229) return;
+				if (selectedFile && !onGoToPath && e.key !== 'Escape') return;
+				if (e.key === 'Enter') {
 					goToPath();
 				} else if (e.key === 'Tab' && listFolders) {
 					e.preventDefault();
@@ -278,7 +280,7 @@
 				aria-pressed={gitDiffOpen}
 				on:click={onToggleGitDiff}
 			>
-				<Icon name="git-diff" size={16} strokeWidth={1.4} />
+				<Icon name="git-diff" class="size-4" strokeWidth={1.4} />
 			</button>
 		</Tooltip>
 	{/if}
@@ -295,7 +297,7 @@
 			on:click={onRefresh}
 			aria-label={$i18n.t('Refresh')}
 		>
-			<Icon name="refresh" size={10} strokeWidth={1.4} class={loading ? 'animate-spin' : ''} />
+			<Icon name="refresh" strokeWidth={1.4} class="size-2.5 {loading ? 'animate-spin' : ''}" />
 		</button>
 	</Tooltip>
 	{#if !selectedFile}
@@ -306,7 +308,7 @@
 					class="shrink-0 flex h-5 w-5 items-center justify-center rounded transition-colors duration-100 text-base-500 dark:text-base-400 hover:text-base-800 dark:hover:text-base-200"
 					aria-label={$i18n.t('Sort')}
 				>
-					<Icon name="sort" size={11} strokeWidth={1.4} />
+					<Icon name="sort" class="size-2.75" strokeWidth={1.4} />
 				</button>
 			</Tooltip>
 
@@ -320,13 +322,12 @@
 							sortMenuOpen = false;
 						}}
 					>
-						<span class="flex-1 text-left">{$i18n.t('Name')}</span>
+						<span class="flex-1 text-start">{$i18n.t('Name')}</span>
 						{#if sortBy === 'name'}
 							<Icon
 								name="chevron-up"
-								size={12}
 								strokeWidth={1.5}
-								class="text-base-500 dark:text-base-400 transition-transform {sortAsc
+								class="size-3 text-base-500 dark:text-base-400 transition-transform {sortAsc
 									? ''
 									: 'rotate-180'}"
 							/>
@@ -340,13 +341,12 @@
 							sortMenuOpen = false;
 						}}
 					>
-						<span class="flex-1 text-left">{$i18n.t('Size')}</span>
+						<span class="flex-1 text-start">{$i18n.t('Size')}</span>
 						{#if sortBy === 'size'}
 							<Icon
 								name="chevron-up"
-								size={12}
 								strokeWidth={1.5}
-								class="text-base-500 dark:text-base-400 transition-transform {sortAsc
+								class="size-3 text-base-500 dark:text-base-400 transition-transform {sortAsc
 									? ''
 									: 'rotate-180'}"
 							/>
@@ -360,13 +360,12 @@
 							sortMenuOpen = false;
 						}}
 					>
-						<span class="flex-1 text-left">{$i18n.t('Date Modified')}</span>
+						<span class="flex-1 text-start">{$i18n.t('Date Modified')}</span>
 						{#if sortBy === 'date'}
 							<Icon
 								name="chevron-up"
-								size={12}
 								strokeWidth={1.5}
-								class="text-base-500 dark:text-base-400 transition-transform {sortAsc
+								class="size-3 text-base-500 dark:text-base-400 transition-transform {sortAsc
 									? ''
 									: 'rotate-180'}"
 							/>
@@ -381,13 +380,12 @@
 								sortMenuOpen = false;
 							}}
 						>
-							<span class="flex-1 text-left">{$i18n.t('Date Added')}</span>
+							<span class="flex-1 text-start">{$i18n.t('Date Added')}</span>
 							{#if sortBy === 'created'}
 								<Icon
 									name="chevron-up"
-									size={12}
 									strokeWidth={1.5}
-									class="text-base-500 dark:text-base-400 transition-transform {sortAsc
+									class="size-3 text-base-500 dark:text-base-400 transition-transform {sortAsc
 										? ''
 										: 'rotate-180'}"
 								/>
@@ -407,7 +405,7 @@
 					aria-expanded={showSearch}
 					on:click={onToggleSearch}
 				>
-					<Icon name="search" size={11} strokeWidth={1.4} />
+					<Icon name="search" class="size-2.75" strokeWidth={1.4} />
 				</button>
 			</Tooltip>
 		{/if}
@@ -418,7 +416,7 @@
 					class="shrink-0 flex h-5 w-5 items-center justify-center rounded transition-colors duration-100 text-base-500 dark:text-base-400 hover:text-base-800 dark:hover:text-base-200"
 					aria-label={$i18n.t('Actions')}
 				>
-					<Icon name="three-dots" size={11} strokeWidth={1.4} />
+					<Icon name="three-dots" class="size-2.75" strokeWidth={1.4} />
 				</button>
 			</Tooltip>
 
@@ -433,7 +431,7 @@
 						}}
 						disabled={!writable}
 					>
-						<Icon name="file-plus" size={14} strokeWidth={1.5} />
+						<Icon name="file-plus" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('New File')}</span>
 					</button>
 					<button
@@ -445,7 +443,7 @@
 						}}
 						disabled={!writable}
 					>
-						<Icon name="folder-plus" size={14} strokeWidth={1.5} />
+						<Icon name="folder-plus" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('New Folder')}</span>
 					</button>
 					<button
@@ -457,7 +455,7 @@
 						}}
 						disabled={!writable}
 					>
-						<Icon name="upload-tray" size={14} strokeWidth={1.5} />
+						<Icon name="upload-tray" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('Upload')}</span>
 					</button>
 					{#if onUploadFolder}
@@ -470,7 +468,7 @@
 								onUploadFolder?.();
 							}}
 						>
-							<Icon name="folder-upload" size={14} strokeWidth={1.5} />
+							<Icon name="folder-upload" class="size-3.5" strokeWidth={1.5} />
 							<span>{$i18n.t('Upload Folder')}</span>
 						</button>
 					{/if}
@@ -482,7 +480,7 @@
 							actionsMenuOpen = false;
 						}}
 					>
-						<Icon name="download-tray" size={14} strokeWidth={1.5} />
+						<Icon name="download-tray" class="size-3.5" strokeWidth={1.5} />
 						<span>{$i18n.t('Download')}</span>
 					</button>
 					<button
@@ -493,7 +491,7 @@
 							actionsMenuOpen = false;
 						}}
 					>
-						<Icon name={showHidden ? 'eye-off' : 'eye'} size={14} strokeWidth={1.5} />
+						<Icon name={showHidden ? 'eye-off' : 'eye'} class="size-3.5" strokeWidth={1.5} />
 						<span>{showHidden ? $i18n.t('Hide Hidden Files') : $i18n.t('Show Hidden Files')}</span>
 					</button>
 					{#if viewMode !== null}
@@ -508,8 +506,8 @@
 									actionsMenuOpen = false;
 								}}
 							>
-								<Icon name={mode} size={12} strokeWidth={1.4} />
-								<span class="flex-1 text-left"
+								<Icon name={mode} class="size-3" strokeWidth={1.4} />
+								<span class="flex-1 text-start"
 									>{mode === 'grid' ? $i18n.t('Grid view') : $i18n.t('List view')}</span
 								>
 								{#if viewMode === mode}

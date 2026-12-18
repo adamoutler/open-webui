@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import ProfileImage from '$lib/components/chat/Messages/ProfileImage.svelte';
 	import { getAbortSignal, getContext, onMount } from 'svelte';
 	const i18n = getContext('i18n');
@@ -59,20 +60,21 @@
 		const [channelMembers, searchResults] = await Promise.all([
 			requestChannelId
 				? getChannelMembersById(
-						localStorage.token,
+						getAccessToken(),
 						requestChannelId,
 						requestQuery,
 						'name',
 						'asc',
 						1,
-						signal
+						signal,
+						false
 					).catch((error) => {
 						if (signal.aborted) return null;
 						console.error('Error loading channel members:', error);
 						return null;
 					})
 				: Promise.resolve(null),
-			searchUsers(localStorage.token, requestQuery, undefined, undefined, 1, signal).catch(
+			searchUsers(getAccessToken(), requestQuery, undefined, undefined, 1, signal).catch(
 				(error) => {
 					if (signal.aborted) return null;
 					console.error('Error searching users:', error);
@@ -140,7 +142,7 @@
 
 	onMount(() => {
 		if ($config?.features?.enable_apps && channelId && triggerChar === '@') {
-			getChannelMentionApps(localStorage.token, channelId)
+			getChannelMentionApps(getAccessToken(), channelId)
 				.then((apps) => {
 					_apps = apps.map((a) => ({
 						type: 'app',
@@ -230,7 +232,7 @@
 							on:mousemove={() => {
 								selectedIndex = i;
 							}}
-							class="flex h-6 w-full items-center gap-2 rounded-xl px-2 text-left text-[0.8125rem] transition-colors duration-75 hover:bg-base-50/40 dark:hover:bg-base-800/40 {i ===
+							class="flex h-6 w-full items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] transition-colors duration-75 hover:bg-base-50/40 dark:hover:bg-base-800/40 {i ===
 							selectedIndex
 								? 'app-interactive-active selected-command-option-button'
 								: ''}"
@@ -260,12 +262,14 @@
 								<img
 									src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${item.id}&lang=${$i18n.language}&v=${item.data?.info?.updated_at}`}
 									alt={item?.data?.name ?? item.id}
-									class="size-4 shrink-0 rounded-full object-cover"
+									loading="lazy"
+									class="size-4 shrink-0 rounded object-cover"
 									on:error={(e) => {
 										// LICENSE covers this Open WebUI fallback logo.
 										// Do not alter, remove, obscure, or replace it except as LICENSE permits:
 										// https://docs.openwebui.com/license.
-										e.currentTarget.src = '/favicon.png';
+										if (!e.currentTarget.src.endsWith('/favicon.png'))
+											e.currentTarget.src = '/favicon.png';
 									}}
 								/>
 							{:else if item.type === 'user'}
@@ -277,7 +281,8 @@
 										// LICENSE covers this Open WebUI fallback logo.
 										// Do not alter, remove, obscure, or replace it except as LICENSE permits:
 										// https://docs.openwebui.com/license.
-										e.currentTarget.src = '/favicon.png';
+										if (!e.currentTarget.src.endsWith('/favicon.png'))
+											e.currentTarget.src = '/favicon.png';
 									}}
 								/>
 							{/if}

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, onMount } from 'svelte';
 	import type { Writable } from 'svelte/store';
 	import type { i18n as I18n } from 'i18next';
@@ -7,6 +8,7 @@
 	import { config, settings } from '$lib/stores';
 	import { deleteMemoryById, getMemories } from '$lib/apis/memories';
 	import { updateFolderById } from '$lib/apis/folders';
+	import { withListFocus } from '$lib/utils/listFocus';
 	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
 	import UserSettingRow from '$lib/components/chat/Settings/UserSettingRow.svelte';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
@@ -25,7 +27,7 @@
 	let memoryMode = folder.data?.memory ?? '';
 
 	const saveMemoryMode = async () => {
-		const updated = await updateFolderById(localStorage.token, folder.id, {
+		const updated = await updateFolderById(getAccessToken(), folder.id, {
 			data: { memory: memoryMode || null }
 		}).catch((error) => {
 			toast.error(`${error}`);
@@ -38,7 +40,7 @@
 		id: string;
 		content: string;
 		path?: string | null;
-		folder_id?: string | null;
+		user?: { name: string } | null;
 		updated_at?: number;
 	};
 
@@ -47,20 +49,20 @@
 	let showMemoryModal = false;
 	let showDeleteConfirm = false;
 	let selectedMemory: Memory | null = null;
+	let memoryListElement: HTMLElement;
+	let addMemoryButton: HTMLElement;
 
 	const actionButtonClass =
 		'shrink-0 text-xs text-base-500 transition-colors hover:text-base-900 dark:text-base-500 dark:hover:text-base-0';
 
 	const loadMemories = async () => {
 		loading = true;
-		const all: Memory[] =
-			(await getMemories(localStorage.token).catch((error) => {
+		const folderMemories: Memory[] =
+			(await getMemories(getAccessToken(), folder.id).catch((error) => {
 				toast.error(`${error}`);
 				return [];
 			})) ?? [];
-		memories = all
-			.filter((memory) => memory.folder_id === folder.id)
-			.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0));
+		memories = folderMemories.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0));
 		loading = false;
 	};
 
@@ -96,10 +98,11 @@
 		<div class="text-xs text-base-600 dark:text-base-400">
 			{$i18n.t('settings.personal.personalization.savedMemories.label')}
 			{#if !loading}
-				<span class="ml-1 text-base-400 dark:text-base-600">{memories.length}</span>
+				<span class="ms-1 text-base-400 dark:text-base-600">{memories.length}</span>
 			{/if}
 		</div>
 		<button
+			bind:this={addMemoryButton}
 			type="button"
 			class="{actionButtonClass} hover:underline"
 			on:click={() => {
@@ -111,27 +114,33 @@
 		</button>
 	</div>
 
-	{#if loading}
-		<div class="flex min-h-16 w-full items-center justify-center">
-			<Spinner className="size-4" />
-		</div>
-	{:else if memories.length === 0}
-		<div class="min-h-16 text-[0.6875rem] text-base-400 dark:text-base-600">
-			{$i18n.t('No memories in this folder yet.')}
-		</div>
-	{:else}
-		<MemoryList
-			{memories}
-			onEdit={(memory) => {
-				selectedMemory = memory;
-				showMemoryModal = true;
-			}}
-			onRemove={(memory) => {
-				selectedMemory = memory;
-				showDeleteConfirm = true;
-			}}
-		/>
-	{/if}
+	<p class="text-[0.6875rem] text-base-400 dark:text-base-600">
+		{$i18n.t('Everyone with access to this folder shares these memories.')}
+	</p>
+
+	<div bind:this={memoryListElement}>
+		{#if loading}
+			<div class="flex min-h-16 w-full items-center justify-center">
+				<Spinner className="size-4" />
+			</div>
+		{:else if memories.length === 0}
+			<div class="min-h-16 text-[0.6875rem] text-base-400 dark:text-base-600">
+				{$i18n.t('No memories in this folder yet.')}
+			</div>
+		{:else}
+			<MemoryList
+				{memories}
+				onEdit={(memory) => {
+					selectedMemory = memory;
+					showMemoryModal = true;
+				}}
+				onRemove={(memory) => {
+					selectedMemory = memory;
+					showDeleteConfirm = true;
+				}}
+			/>
+		{/if}
+	</div>
 </UserSettingSection>
 
 <MemoryModal
@@ -144,17 +153,24 @@
 <ConfirmDialog
 	title={$i18n.t('Delete Memory?')}
 	show={showDeleteConfirm}
-	on:confirm={async () => {
+	on:confirm={() => {
 		if (!selectedMemory) return;
-		const deleted = await deleteMemoryById(localStorage.token, selectedMemory.id).catch((error) => {
-			toast.error(`${error}`);
-			return null;
-		});
-		if (deleted) {
-			toast.success($i18n.t('Memory deleted successfully'));
-			await loadMemories();
-		}
-		showDeleteConfirm = false;
+		withListFocus(
+			memoryListElement,
+			selectedMemory,
+			async (memory) => {
+				const deleted = await deleteMemoryById(getAccessToken(), memory.id).catch((error) => {
+					toast.error(`${error}`);
+					return null;
+				});
+				if (deleted) {
+					toast.success($i18n.t('Memory deleted successfully'));
+					await loadMemories();
+				}
+				showDeleteConfirm = false;
+			},
+			addMemoryButton
+		);
 	}}
 	on:cancel={() => {
 		showDeleteConfirm = false;

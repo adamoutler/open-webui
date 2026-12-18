@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { resolveMachineTarget } from '$lib/apis/machines';
 	// Keep keys in nested template expressions visible to i18next-parser.
 	// $i18n.t("Terminal unavailable");
@@ -59,7 +60,7 @@
 	// Follows the machine menu: the card only reaches its file while that machine is selected.
 	$: machine =
 		selector && $selectedMachineId === selector
-			? resolveMachineTarget(selector, $machines ?? [], localStorage.token, {
+			? resolveMachineTarget(selector, $machines ?? [], getAccessToken(), {
 					chatId,
 					modelId: item?.model_id ?? modelId
 				})
@@ -230,14 +231,14 @@
 	>
 		<button
 			type="button"
-			class="flex h-full min-w-0 flex-1 items-center gap-2 px-2.5 text-left"
+			class="flex h-full min-w-0 flex-1 items-center gap-2 px-2.5 text-start"
 			on:click={() => (expanded = !expanded)}
 			aria-expanded={expanded}
 		>
 			<div
 				class="flex size-5 shrink-0 items-center justify-center text-base-500 dark:text-base-400"
 			>
-				<Icon name={fileIconName(name || path || '', 'file')} size={14} />
+				<Icon name={fileIconName(name || path || '', 'file')} class="size-3.5" />
 			</div>
 			<div class="min-w-0 flex-1 truncate text-xs font-medium text-base-800 dark:text-base-100">
 				{name}
@@ -246,22 +247,22 @@
 
 		<button
 			type="button"
-			class="mr-1 flex size-6 shrink-0 items-center justify-center rounded text-base-400 transition-colors hover:text-base-700 disabled:opacity-40 disabled:hover:text-base-400 dark:text-base-500 dark:hover:text-base-200 dark:disabled:hover:text-base-500"
+			class="me-1 flex size-6 shrink-0 items-center justify-center rounded text-base-400 transition-colors hover:text-base-700 disabled:opacity-40 disabled:hover:text-base-400 dark:text-base-500 dark:hover:text-base-200 dark:disabled:hover:text-base-500"
 			disabled={unavailable}
 			on:click|stopPropagation={downloadFile}
 			aria-label={t('Download')}
 		>
-			<Icon name="download" size={13} />
+			<Icon name="download" class="size-3.25" />
 		</button>
 		{#if !fileId}
 			<button
 				type="button"
-				class="mr-1 flex size-6 shrink-0 items-center justify-center rounded text-base-400 transition-colors hover:text-base-700 disabled:opacity-40 disabled:hover:text-base-400 dark:text-base-500 dark:hover:text-base-200 dark:disabled:hover:text-base-500"
+				class="me-1 flex size-6 shrink-0 items-center justify-center rounded text-base-400 transition-colors hover:text-base-700 disabled:opacity-40 disabled:hover:text-base-400 dark:text-base-500 dark:hover:text-base-200 dark:disabled:hover:text-base-500"
 				disabled={unavailable}
 				on:click|stopPropagation={openInFiles}
 				aria-label={t('Open')}
 			>
-				<Icon name="external-link" size={13} />
+				<Icon name="external-link" class="size-3.25" />
 			</button>
 		{/if}
 	</div>

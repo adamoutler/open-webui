@@ -6,7 +6,7 @@ export type ThemeColors = Partial<Record<Mode, { bg: string; fg: string }>>;
 // What the default greys are mixed from (see `--app-bg` / `--app-fg` in tailwind.css).
 export const DEFAULT_THEME_COLORS: Record<Mode, { bg: string; fg: string }> = {
 	light: { bg: '#ffffff', fg: '#000000' },
-	dark: { bg: '#171717', fg: '#ffffff' }
+	dark: { bg: '#121212', fg: '#ffffff' }
 };
 
 export function getThemeColors(): ThemeColors {
@@ -23,12 +23,12 @@ export function setThemeColors(colors: ThemeColors): void {
 	applyThemeColors();
 }
 
+let fixedElementFrame = 0;
+
 // Keep in sync with the copy in app.html, which runs before first paint.
 export function applyThemeColors(): void {
 	const root = document.documentElement;
-	const colors = root.classList.contains('her')
-		? undefined
-		: getThemeColors()[root.classList.contains('dark') ? 'dark' : 'light'];
+	const colors = getThemeColors()[root.classList.contains('dark') ? 'dark' : 'light'];
 	if (colors) {
 		root.style.setProperty('--app-bg', colors.bg);
 		root.style.setProperty('--app-fg', colors.fg);
@@ -37,6 +37,16 @@ export function applyThemeColors(): void {
 		root.style.removeProperty('--app-bg');
 		root.style.removeProperty('--app-fg');
 	}
+
+	cancelAnimationFrame(fixedElementFrame);
+	fixedElementFrame = requestAnimationFrame(() => {
+		for (const edge of ['top', 'bottom']) {
+			const fixedElement = document.createElement('div');
+			fixedElement.style.cssText = `position: fixed; ${edge}: 0; left: 0; right: 0; height: 16px; z-index: 2147483647; background: ${getComputedStyle(document.body).backgroundColor};`;
+			document.body.appendChild(fixedElement);
+			requestAnimationFrame(() => requestAnimationFrame(() => fixedElement.remove()));
+		}
+	});
 }
 
 export function setTheme(value: string): void {
@@ -51,7 +61,7 @@ export function setTheme(value: string): void {
 	root.classList.add(dark ? 'dark' : 'light');
 	document
 		.querySelector('meta[name="theme-color"]')
-		?.setAttribute('content', value === 'her' ? '#983724' : dark ? '#171717' : '#ffffff');
+		?.setAttribute('content', dark ? '#121212' : '#ffffff');
 	applyThemeColors();
 	window.applyTheme?.();
 }

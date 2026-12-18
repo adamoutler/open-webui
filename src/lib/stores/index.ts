@@ -7,6 +7,7 @@ import {
 import { APP_NAME } from '$lib/constants';
 import { type Writable, derived, get, writable } from 'svelte/store';
 import type { CommentTarget } from '$lib/apis/comments';
+import type { Team } from '$lib/apis/teams';
 import type { ModelConfig } from '$lib/apis';
 import type { Banner } from '$lib/types';
 import type { FolderDetails } from './folderStates';
@@ -84,15 +85,20 @@ type ChannelListItem = {
 export const channels = writable<ChannelListItem[]>([]);
 export const channelId = writable(null);
 
+export const teams = writable<Team[]>([]);
+
 export {
 	chats,
 	pinnedChats,
-	recentChats,
-	refreshRecentChats,
+	activity,
+	activityMoreWaiting,
+	refreshActivity,
+	activityView,
+	setActivityView,
 	activeFolders,
-	refreshActiveFolders
+	refreshActiveFolders,
+	ACTIVITY_LIMIT
 } from './chatList';
-export const pinnedNotes = writable([]);
 export const tags = writable([]);
 export const folders = writable([]);
 
@@ -132,14 +138,6 @@ export type VideoModel = {
 export const videoModels: Writable<null | VideoModel[]> = writable(null);
 
 export type WorkspaceSection = 'models' | 'knowledge' | 'prompts' | 'skills' | 'tools';
-export type WorkspaceAction = {
-	id: string;
-	label: string;
-	href?: string;
-	onClick?: () => void | Promise<void>;
-	visible?: boolean;
-};
-
 export const adminUserCount: Writable<number | null> = writable(null);
 export const adminGroupCount: Writable<number | null> = writable(null);
 export const adminLeaderboardCount: Writable<number | null> = writable(null);
@@ -168,6 +166,75 @@ export const visiblePinnedModels = derived([pinnedModels, models], ([$pinnedMode
 	)
 );
 
+export const canUseNotes = derived(
+	[config, user],
+	([$config, $user]) =>
+		($config?.features?.enable_notes ?? false) &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.notes ?? true))
+);
+
+export const canUseCalendar = derived(
+	[config, user],
+	([$config, $user]) =>
+		($config?.features?.enable_calendar ?? false) &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.calendar ?? false))
+);
+
+export const canUseAutomations = derived(
+	[config, user],
+	([$config, $user]) =>
+		($config?.features?.enable_automations ?? false) &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.automations ?? false))
+);
+
+export const canUseFolders = derived(
+	[config, user],
+	([$config, $user]) =>
+		($config?.features?.enable_folders ?? true) &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.folders ?? true))
+);
+
+// Tasks live in folders, so they need folders too.
+export const canUseTasks = derived(
+	[config, canUseFolders],
+	([$config, $canUseFolders]) => ($config?.features?.enable_tasks ?? false) && $canUseFolders
+);
+
+export const canUseCanvas = derived(
+	[config, user],
+	([$config, $user]) =>
+		($config?.features?.enable_canvas ?? false) &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.canvas ?? true))
+);
+
+// Home is one grid of widgets in this person's order: what Home itself has, built-in ones and artifacts. Its own are always in the
+// list, where all but the message box can be hidden. Ones never placed keep the order Home starts out with.
+export const HOME_GREETING = 'greeting';
+export const HOME_COMPOSER = 'composer';
+export const HOME_ACTIVITY = 'activity';
+export const isHomeOwn = (id: string) => [HOME_GREETING, HOME_COMPOSER, HOME_ACTIVITY].includes(id);
+/** As tall as what they hold, such as a message being typed, so only their width can be set. */
+export const fitsContent = (id: string) => [HOME_GREETING, HOME_COMPOSER].includes(id);
+export const homeWidgets = derived(settings, ($settings): HomeWidget[] => {
+	// Continue used to be a tile of its own; its folders are now the top of Activity.
+	const saved = ($settings?.homeWidgets ?? []).filter(({ id }) => id !== 'continue');
+	const unplaced = (...ids: string[]) =>
+		ids.filter((id) => !saved.some((widget) => widget.id === id)).map((id) => ({ id }));
+	return [...unplaced(HOME_GREETING, HOME_COMPOSER), ...saved, ...unplaced(HOME_ACTIVITY)];
+});
+/** A new widget goes after the ones already there, ahead of Activity below them. */
+export const withHomeWidget = (widgets: HomeWidget[], id: string): HomeWidget[] => {
+	const last = widgets.findLastIndex((widget) => widget.id !== HOME_ACTIVITY);
+	return widgets.toSpliced(last + 1, 0, { id });
+};
+
+export const canUseArtifacts = derived(
+	[config, user],
+	([$config, $user]) =>
+		($config?.features?.enable_artifacts ?? false) &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.artifacts ?? true))
+);
+
 export const visibleControls = derived(
 	[config, user],
 	([$config, $user]) =>
@@ -177,6 +244,48 @@ export const visibleControls = derived(
 				isControlVisible(id, { config: $config, user: $user })
 			])
 		) as Record<ControlId, boolean>
+);
+
+/** Built-in widgets someone adds to Home. One about a single thing carries its id, as "note:<id>". */
+const HOME_BUILTINS = [
+	'tasks',
+	'calendar',
+	'waiting',
+	'automation',
+	'note',
+	'clock',
+	'usage'
+] as const;
+export type HomeBuiltin = (typeof HOME_BUILTINS)[number];
+export const homeBuiltinOf = (id: string) =>
+	HOME_BUILTINS.find((builtin) => id === builtin || id.startsWith(`${builtin}:`));
+/** Names of everything on Home but artifacts, which have their own, and the message box. */
+export const homeWidgetLabels = (t: (key: string) => string): Record<string, string> => ({
+	[HOME_GREETING]: t('Greeting'),
+	[HOME_ACTIVITY]: t('Activity'),
+	tasks: t('Tasks'),
+	calendar: t('Calendar'),
+	waiting: t('Waiting for you'),
+	automation: t('Automation'),
+	note: t('Note'),
+	clock: t('Clock'),
+	usage: t('settings.personal.usage.title')
+});
+/** The ones this person has the features for. */
+export const homeBuiltins = derived(
+	[canUseTasks, canUseCalendar, canUseAutomations, canUseNotes, visibleControls],
+	([$canUseTasks, $canUseCalendar, $canUseAutomations, $canUseNotes, $visibleControls]) => {
+		const usable: Record<HomeBuiltin, boolean> = {
+			tasks: $canUseTasks,
+			calendar: $canUseCalendar,
+			waiting: true,
+			automation: $canUseAutomations,
+			note: $canUseNotes,
+			clock: true,
+			usage: $visibleControls['settings.usage']
+		};
+		return HOME_BUILTINS.filter((builtin) => usable[builtin]);
+	}
 );
 
 export const audioQueue = writable<AudioQueue | null>(null);
@@ -198,6 +307,18 @@ export type ChannelQueuedMessage = {
 export const channelRequestQueues = writable<Record<string, ChannelQueuedMessage[]>>({});
 
 export const sidebarWidth = writable(245);
+
+/** A widget on Home: one of its own, a built-in one or an artifact's id. x is the column it was put in, gap the rows left empty above it, w and h its size once resized, all in grid steps (HomeWidgets.svelte). analog is a clock's face, month whether a calendar shows it. */
+export type HomeWidget = {
+	id: string;
+	x?: number;
+	gap?: number;
+	w?: number;
+	h?: number;
+	hidden?: boolean;
+	analog?: boolean;
+	month?: boolean;
+};
 
 export type SettingsModalRequest = {
 	tab: string;
@@ -236,8 +357,12 @@ export const temporaryChat = writable(false);
 export const openEmbeddedChatIds = writable<Set<string>>(new Set());
 /** The saved chat whose tab is in front, when it is not the main chat. */
 export const activeChatTabId = writable<string | null>(null);
+/** A prompt the next new main chat sends. Set only by in-app actions, never from the URL. */
+export const newChatPrompt = writable<string | null>(null);
 export const chatTabRequest = writable<
-	{ parentChatId: string; prompt: string } | { folderId: string; chatId?: string } | null
+	| { parentChatId: string; prompt: string }
+	| { folderId: string; chatId?: string; draft?: { prompt: string; taskId: string } }
+	| null
 >(null);
 
 export type QueryData = {
@@ -334,12 +459,17 @@ type Settings = {
 	pinnedModels?: string[];
 	temporaryChatByDefault?: boolean;
 	detectArtifacts?: boolean;
+	/** The tools each artifact may call as this person, by artifact id. */
+	artifactTools?: Record<string, string[]>;
+	/** Home's tiles, in order. */
+	homeWidgets?: HomeWidget[];
 	showUpdateToast?: boolean;
 	showChangelog?: boolean;
 	showEmojiInCall?: boolean;
 	voiceInterruption?: boolean;
 	collapseCodeBlocks?: boolean;
 	expandDetails?: boolean;
+	collapseIntermediateSteps?: boolean;
 	notificationSound?: boolean;
 	notificationSoundType?: NotificationSoundStyle;
 	notificationSoundAlways?: boolean;
@@ -370,8 +500,6 @@ type Settings = {
 	iframeSandboxAllowForms?: boolean;
 	iframeSandboxAllowSameOrigin?: boolean;
 	iframeSandboxAllowDownloads?: boolean;
-	machinePreviewAllowSameOrigin?: boolean;
-	terminalPreviewAllowSameOrigin?: boolean; // former name
 	scrollOnBranchChange?: boolean;
 	scrollOnResponseGeneration?: boolean;
 	machineFileDisplay?: 'sidebar' | 'inline';
@@ -398,9 +526,18 @@ type Settings = {
 	renderMarkdownInAssistantMessages?: boolean;
 	recentEmojis?: string[];
 	pinnedMenuItems?: string[];
+	/** Ids of everything pinned to the sidebar, in display order. */
+	pinnedOrder?: string[];
+	/** The pinned notes' order from before pinnedOrder, read until that is saved. */
 	pinnedNotesOrder?: string[];
-	/** Sidebar section ids ('models', 'notes', 'channels', 'folders', 'chats') in display order. */
+	/** Sidebar section ids ('pinned', 'teams', 'models', 'channels', 'folders', 'chats') in display order. */
 	sidebarSectionOrder?: string[];
+	/** Sidebar section ids the user has hidden. */
+	sidebarSectionHidden?: string[];
+	/** Folder page tab ids ('overview', 'files', 'chats', ...) in display order. */
+	folderTabOrder?: string[];
+	/** Folder page tab ids the user has hidden. */
+	folderTabHidden?: string[];
 	/** Folder ids in display order, by parent folder id ('root' for top-level folders and folderSections). */
 	folderOrder?: Record<string, string[]>;
 	/** Whose top-level folders the sidebar lists. */
@@ -475,6 +612,7 @@ type Config = {
 		tts: { engine: string; voice: string; split_on: string };
 	};
 	license_metadata: any;
+	user_count?: number;
 	status: boolean;
 	name: string;
 	version: string;
@@ -513,15 +651,25 @@ type Config = {
 		enable_comments?: boolean;
 		enable_notifications?: boolean;
 		enable_channels?: boolean;
+		enable_teams?: boolean;
+		enable_tasks?: boolean;
+		enable_canvas?: boolean;
+		enable_artifacts?: boolean;
+		enable_folders?: boolean;
 		enable_user_webhooks?: boolean;
 		enable_automations?: boolean;
 		enable_automation_webhooks?: boolean;
 		enable_calendar?: boolean;
+		enable_calendar_subscriptions?: boolean;
+		enable_calendar_caldav?: boolean;
+		enable_calendar_publishing?: boolean;
 		enable_subagents?: boolean;
+		enable_skill_lazy_loading?: boolean;
 		enable_plugins?: boolean;
 		enable_tools?: boolean;
 		enable_functions?: boolean;
 		enable_tool_servers?: boolean;
+		enable_runtimes?: boolean;
 		enable_machines?: boolean;
 		// The user's own machines, models and tool servers come from their Tether.
 		tether?: boolean;
@@ -531,9 +679,11 @@ type Config = {
 		enable_follow_up_generation: boolean;
 		enable_tags_generation: boolean;
 		enable_version_update_check: boolean;
+		offline_mode: boolean;
 		enable_pyodide_file_persistence?: boolean;
 		folder_max_file_count?: number;
 		websocket_heartbeat_interval?: number | null;
+		browser_session_idle_timeout?: number;
 	};
 	oauth: {
 		providers: {
@@ -557,10 +707,14 @@ type PromptSuggestion = {
 };
 
 export type SessionUser = {
+	expires_at?: number | null;
 	permissions: any;
 	id: string;
 	email: string;
 	name: string;
 	role: string;
 	profile_image_url: string;
+	bio?: string | null;
+	gender?: string | null;
+	date_of_birth?: string | null;
 };

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import ctypes
 import logging
 import mimetypes
 import os
+import platform
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +45,7 @@ from starsessions.stores.redis import RedisStore
 
 from open_webui.utils.machines import machine_id_of, normalize_machine_id
 from open_webui.config import (
+    BROWSER_SESSION_IDLE_SECONDS,
     BYPASS_ADMIN_ACCESS_CONTROL,
     CACHE_DIR,
     CORS_ALLOW_ORIGIN,
@@ -59,11 +62,14 @@ from open_webui.config import (
     GOOGLE_DRIVE_API_KEY,
     GOOGLE_DRIVE_CLIENT_ID,
     IFRAME_CSP,
+    MALLOC_RELEASE_THRESHOLD,
+    MALLOC_TRIM_INTERVAL,
     OAUTH_PROVIDERS,
     ONEDRIVE_CLIENT_ID_BUSINESS,
     ONEDRIVE_CLIENT_ID_PERSONAL,
     ONEDRIVE_SHAREPOINT_TENANT_ID,
     ONEDRIVE_SHAREPOINT_URL,
+    SAML_IDP_METADATA_URL,
     STATIC_DIR,
     THREAD_POOL_SIZE,
     THREAD_POOL_THREAD_NAME_PREFIX,
@@ -84,6 +90,7 @@ from open_webui.env import (
     DEPLOYMENT_ID,
     ENABLE_AUDIT_ANONYMOUS_REQUESTS,
     ENABLE_AUDIT_GET_REQUESTS,
+    ENABLE_BEARER_SESSIONS,
     ENABLE_COMPRESSION_MIDDLEWARE,
     ENABLE_CUSTOM_MODEL_FALLBACK,
     ENABLE_EASTER_EGGS,
@@ -94,6 +101,7 @@ from open_webui.env import (
     ENABLE_PLUGINS,
     ENABLE_PUBLIC_ACTIVE_USERS_COUNT,
     ENABLE_PYODIDE_FILE_PERSISTENCE,
+    ENABLE_RUNTIMES,
     # SCIM
     ENABLE_SCIM,
     ENABLE_SIGNUP_PASSWORD_CONFIRMATION,
@@ -108,6 +116,7 @@ from open_webui.env import (
     LICENSE_KEY,
     LOG_FORMAT,
     MAX_BODY_LOG_SIZE,
+    OFFLINE_MODE,
     # Redis
     REDIS_KEY_PREFIX,
     REDIS_TASK_TTL,
@@ -151,12 +160,15 @@ from open_webui.models.models import Models, normalize_model_tags
 from open_webui.models.groups import Groups, resolve_group_default_models
 from open_webui.models.users import Users
 from open_webui.routers import (
+    activity,
     apps,
     analytics,
+    artifacts,
     audio,
     auths,
     automations,
     calendar,
+    canvases,
     channels,
     chats,
     comments,
@@ -169,6 +181,7 @@ from open_webui.routers import (
     images,
     knowledge,
     machines,
+    mcp,
     memories,
     mfa,
     models,
@@ -176,23 +189,26 @@ from open_webui.routers import (
     notifications,
     ollama,
     openai,
+    pins,
     pipelines,
     prompts,
     retrieval,
+    runtimes,
     scim,
     search,
     skills,
+    system_model,
     tasks,
+    teams,
     tools,
     users,
     utils,
     videos,
 )
 from open_webui.routers.retrieval import (
-    get_ef,
-    get_embedding_function,
-    get_reranking_function,
-    get_rf,
+    get_app_embedding_function,
+    load_embedding_model,
+    load_reranking_model,
 )
 from open_webui.socket.main import (
     MODELS,
@@ -209,20 +225,20 @@ from open_webui.socket.main import (
 from open_webui.socket.main import (
     app as socket_app,
 )
-from open_webui.tasks import (
-    cleanup_task,
-    create_task,
+from open_webui.runs import (
+    cleanup_run,
+    create_run,
     get_response_streams_by_chat_id,
-    has_active_tasks,
-    list_task_ids_by_item_id,
-    list_tasks,
-    redis_task_command_listener,
-    redis_task_heartbeat,
-    stop_item_tasks,
-    stop_task,
-)  # Import from tasks.py
+    has_active_runs,
+    list_run_ids_by_item_id,
+    list_runs,
+    redis_run_command_listener,
+    redis_run_heartbeat,
+    stop_item_runs,
+    stop_run,
+)
 from open_webui.utils import logger
-from open_webui.utils.access_control import has_permission
+from open_webui.utils.access_control import get_model_info, has_permission
 from open_webui.utils.access_control.folders import has_folder_write_access
 from open_webui.utils.actions import chat_action as chat_action_handler
 from open_webui.utils.asgi_middleware import AppHTTPMiddleware, BrowserCORSMiddleware
@@ -234,7 +250,7 @@ from open_webui.utils.auth import (
     get_http_authorization_cred,
     get_license_data,
     get_verified_user,
-    is_valid_token,
+    get_token_user,
 )
 from open_webui.utils.chat import (
     register_temporary_chat_session,
@@ -256,7 +272,7 @@ from open_webui.utils.embeddings import generate_embeddings
 from open_webui.utils.headers import get_headers_and_cookies
 from open_webui.utils.images.connections import migrate_legacy_image_config
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.json_response import apply_orjson_http_json
+from open_webui.utils.json_response import apply_jiter_request_json
 from open_webui.utils.logger import start_logger
 from open_webui.utils.middleware import (
     background_tasks_handler,
@@ -264,6 +280,7 @@ from open_webui.utils.middleware import (
     process_chat_payload,
     process_chat_response,
     publish_chat_failed_event,
+    route_chat_model,
 )
 from open_webui.utils.misc import get_response_error_detail, merge_model_params
 from open_webui.utils.model_ids import strip_provider_model_prefix
@@ -274,7 +291,7 @@ from open_webui.utils.models import (
     get_filtered_models,
 )
 from open_webui.routers.openai import get_tether_model, get_tether_models
-from open_webui.utils.payload import apply_model_controls
+from open_webui.utils.payload import apply_chat_model_params
 from open_webui.utils.oauth import (
     OAuthClientInformationFull,
     OAuthClientManager,
@@ -282,6 +299,8 @@ from open_webui.utils.oauth import (
     apply_connection_oauth_options,
     decrypt_data,
     encrypt_data,
+    get_client_id_metadata_document,
+    get_oauth_client_info_with_client_id_metadata_document,
     get_oauth_client_info_with_dynamic_client_registration,
     get_oauth_client_info_with_static_credentials,
     recover_oauth_client_metadata,
@@ -291,6 +310,7 @@ from open_webui.utils.plugin import install_tool_and_function_dependencies
 from open_webui.utils.recurrence import RecurrenceEvaluationTimeout
 from open_webui.utils.redis import get_redis_client
 from open_webui.utils.session_pool import cleanup_response, get_client_timeout, get_session, stream_wrapper
+from open_webui.utils.tether import can_use_tether
 from open_webui.utils.tool_approval import (
     ResolveToolCallForm,
     build_tool_approval_resume_payload,
@@ -304,6 +324,16 @@ if SAFE_MODE:
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
 log = logging.getLogger(__name__)
+
+M_TRIM_THRESHOLD = -1
+M_MMAP_THRESHOLD = -3
+
+
+async def periodic_malloc_trim(libc: ctypes.CDLL):
+    """Return freed memory that glibc still holds to the OS."""
+    while True:
+        await asyncio.sleep(MALLOC_TRIM_INTERVAL)
+        await asyncio.to_thread(libc.malloc_trim, 0)
 
 
 async def emit_chat_list_event(metadata: dict, chat_id: str):
@@ -334,12 +364,15 @@ class SPAStaticFiles(StaticFiles):
         self, full_path: str, stat_result: os.stat_result, scope: dict, status_code: int = 200
     ) -> Response:
         response = super().file_response(full_path, stat_result, scope, status_code)
+        normalized_path = str(full_path).replace(os.sep, '/')
         if full_path.endswith('.html'):
             # Stale cached HTML references chunks from an older build
             response.headers['Cache-Control'] = 'no-cache'
-        elif '/_app/immutable/' in str(full_path).replace(os.sep, '/'):
+        elif '/_app/immutable/' in normalized_path:
             # Content-hashed build output never changes under the same name
             response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        elif '/assets/fonts/' in normalized_path:
+            response.headers['Cache-Control'] = 'public, max-age=604800'
         return response
 
 
@@ -387,6 +420,15 @@ async def lifespan(app: FastAPI):
                 thread_name_prefix=THREAD_POOL_THREAD_NAME_PREFIX,
             )
         )
+
+    if platform.libc_ver()[0] == 'glibc':
+        libc = ctypes.CDLL(None)
+        if MALLOC_RELEASE_THRESHOLD > 0:
+            # glibc's own thresholds grow as it runs and keep freed memory in the process
+            libc.mallopt(M_MMAP_THRESHOLD, MALLOC_RELEASE_THRESHOLD)
+            libc.mallopt(M_TRIM_THRESHOLD, MALLOC_RELEASE_THRESHOLD)
+        if MALLOC_TRIM_INTERVAL > 0:
+            app.state.periodic_malloc_trim = asyncio.create_task(periodic_malloc_trim(libc))
 
     app.state.instance_id = INSTANCE_ID
     start_logger()
@@ -440,9 +482,9 @@ async def lifespan(app: FastAPI):
     await app_connections.start(app.state.redis)
 
     if app.state.redis is not None:
-        app.state.redis_task_command_listener = asyncio.create_task(redis_task_command_listener(app))
+        app.state.redis_run_command_listener = asyncio.create_task(redis_run_command_listener(app))
         if REDIS_TASK_TTL > 0:
-            app.state.redis_task_heartbeat = asyncio.create_task(redis_task_heartbeat(app))
+            app.state.redis_run_heartbeat = asyncio.create_task(redis_run_heartbeat(app))
 
     if WEBSOCKET_MANAGER == 'redis':
         # socket.io only starts listening on its first connect; event call answers need it earlier
@@ -505,7 +547,7 @@ async def lifespan(app: FastAPI):
             log.info('Initializing tool servers...')
             try:
                 await set_tool_servers(mock_request)
-                log.info('Initialized %s tool server(s)', len(app.state.TOOL_SERVERS))
+                log.info('Initialized %s tool server(s)', len(app.state.TOOL_SERVERS or []))
             except Exception as e:
                 log.warning(f'Failed to initialize tool servers at startup: {e}')
 
@@ -540,14 +582,17 @@ async def lifespan(app: FastAPI):
 
     await close_session()
 
-    if hasattr(app.state, 'redis_task_command_listener'):
-        app.state.redis_task_command_listener.cancel()
+    if hasattr(app.state, 'redis_run_command_listener'):
+        app.state.redis_run_command_listener.cancel()
 
-    if hasattr(app.state, 'redis_task_heartbeat'):
-        app.state.redis_task_heartbeat.cancel()
+    if hasattr(app.state, 'redis_run_heartbeat'):
+        app.state.redis_run_heartbeat.cancel()
 
     if hasattr(app.state, 'prefetch_tool_servers'):
         app.state.prefetch_tool_servers.cancel()
+
+    if hasattr(app.state, 'periodic_malloc_trim'):
+        app.state.periodic_malloc_trim.cancel()
 
     app.state.periodic_socket_authentication.cancel()
     app.state.periodic_usage_pool_cleanup.cancel()
@@ -557,9 +602,8 @@ async def lifespan(app: FastAPI):
     await publish_event(request, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
 
 
-# ENABLE_ORJSON: orjson for request-body parsing and JSONResponse bodies;
-# response_model routes keep FastAPI's Pydantic fast path either way.
-apply_orjson_http_json()
+# ENABLE_JITER: jiter for request-body parsing; responses keep starlette's and FastAPI's own encoders.
+apply_jiter_request_json()
 
 # LICENSE covers this Open WebUI API metadata identifier.
 # Do not alter, remove, obscure, or replace it except as LICENSE permits:
@@ -570,6 +614,8 @@ app = FastAPI(
     openapi_url='/openapi.json' if ENV == 'dev' else None,
     redoc_url=None,
     lifespan=lifespan,
+    # Open WebUI already exports its own request metrics and error logs
+    telemetry={'metrics': False, 'logs': False},
 )
 
 
@@ -622,7 +668,7 @@ app.state.OPENAI_MODELS = OPENAI_MODELS
 
 # Tool servers
 
-app.state.TOOL_SERVERS = []
+app.state.TOOL_SERVERS = None
 
 # Machines
 
@@ -657,7 +703,7 @@ async def initialize_runtime_config(app: FastAPI):
             auth_type = tool_server_connection.get('auth_type', 'none')
             oauth_client_info = (tool_server_connection.get('info') or {}).get('oauth_client_info', '')
 
-            if server_id and auth_type in ('oauth_2.1', 'oauth_2.1_static') and oauth_client_info:
+            if server_id and auth_type in ('oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd') and oauth_client_info:
                 try:
                     oauth_client_info = resolve_oauth_client_info(tool_server_connection)
                     oauth_client_info = await recover_oauth_client_metadata(tool_server_connection, oauth_client_info)
@@ -680,92 +726,17 @@ async def initialize_runtime_config(app: FastAPI):
                     )
 
     app.state.EMBEDDING_FUNCTION = None
-    app.state.RERANKING_FUNCTION = None
     app.state.ef = None
     app.state.rf = None
     app.state.YOUTUBE_LOADER_TRANSLATION = None
 
     try:
-        rag_config = await Config.get_many(
-            'rag.embedding_engine',
-            'rag.embedding_model',
-            'rag.enable_hybrid_search',
-            'rag.bypass_embedding_and_retrieval',
-            'rag.reranking_engine',
-            'rag.reranking_model',
-            'rag.external_reranker_url',
-            'rag.external_reranker_api_key',
-            'rag.external_reranker_timeout',
-        )
-        app.state.ef = get_ef(rag_config.get('rag.embedding_engine'), rag_config.get('rag.embedding_model'))
-        if rag_config.get('rag.enable_hybrid_search') and not rag_config.get('rag.bypass_embedding_and_retrieval'):
-            app.state.rf = get_rf(
-                rag_config.get('rag.reranking_engine'),
-                rag_config.get('rag.reranking_model'),
-                rag_config.get('rag.external_reranker_url'),
-                rag_config.get('rag.external_reranker_api_key'),
-                rag_config.get('rag.external_reranker_timeout'),
-            )
-        else:
-            app.state.rf = None
+        await load_reranking_model(app)
     except Exception as e:
         log.error(f'Error updating models: {e}')
-        app.state.rf = None
 
-    rag_config = await Config.get_many(
-        'rag.embedding_engine',
-        'rag.embedding_model',
-        'rag.openai.api_base_url',
-        'rag.ollama.base_url',
-        'rag.azure_openai.base_url',
-        'rag.openai.api_key',
-        'rag.ollama.api_key',
-        'rag.azure_openai.api_key',
-        'rag.embedding_batch_size',
-        'rag.azure_openai.api_version',
-        'rag.enable_async_embedding',
-        'rag.embedding_concurrent_requests',
-        'rag.reranking_engine',
-        'rag.reranking_model',
-        'rag.reranking_batch_size',
-    )
-    embedding_engine = rag_config.get('rag.embedding_engine')
-    app.state.EMBEDDING_FUNCTION = get_embedding_function(
-        embedding_engine,
-        rag_config.get('rag.embedding_model'),
-        embedding_function=app.state.ef,
-        url=(
-            rag_config.get('rag.openai.api_base_url')
-            if embedding_engine == 'openai'
-            else (
-                rag_config.get('rag.ollama.base_url')
-                if embedding_engine == 'ollama'
-                else rag_config.get('rag.azure_openai.base_url')
-            )
-        ),
-        key=(
-            rag_config.get('rag.openai.api_key')
-            if embedding_engine == 'openai'
-            else (
-                rag_config.get('rag.ollama.api_key')
-                if embedding_engine == 'ollama'
-                else rag_config.get('rag.azure_openai.api_key')
-            )
-        ),
-        embedding_batch_size=rag_config.get('rag.embedding_batch_size'),
-        azure_api_version=(
-            rag_config.get('rag.azure_openai.api_version') if embedding_engine == 'azure_openai' else None
-        ),
-        enable_async=rag_config.get('rag.enable_async_embedding'),
-        concurrent_requests=rag_config.get('rag.embedding_concurrent_requests'),
-    )
-
-    app.state.RERANKING_FUNCTION = get_reranking_function(
-        rag_config.get('rag.reranking_engine'),
-        rag_config.get('rag.reranking_model'),
-        reranking_function=app.state.rf,
-        reranking_batch_size=rag_config.get('rag.reranking_batch_size'),
-    )
+    await load_embedding_model(app)
+    app.state.EMBEDDING_FUNCTION = get_app_embedding_function(app)
 
 
 # Audio
@@ -813,7 +784,7 @@ app.add_middleware(AppHTTPMiddleware)
 app.add_middleware(
     BrowserCORSMiddleware,
     allow_origins=CORS_ALLOW_ORIGIN,
-    allow_credentials=True,
+    allow_credentials=CORS_ALLOW_ORIGIN != ['*'],
     allow_methods=['*'],
     allow_headers=['*'],
 )
@@ -827,7 +798,7 @@ app.include_router(openai.router, prefix='/openai', tags=['openai'])
 
 
 app.include_router(pipelines.router, prefix='/api/v1/pipelines', tags=['pipelines'])
-app.include_router(tasks.router, prefix='/api/v1/tasks', tags=['tasks'])
+app.include_router(system_model.router, prefix='/api/v1/system_model', tags=['system_model'])
 app.include_router(images.router, prefix='/api/v1/images', tags=['images'])
 app.include_router(videos.router, prefix='/api/v1/videos', tags=['videos'])
 
@@ -845,11 +816,15 @@ app.include_router(mfa.router, prefix='/api/v1/auths/mfa', tags=['auths'])
 app.include_router(users.router, prefix='/api/v1/users', tags=['users'])
 
 
+app.include_router(activity.router, prefix='/api/v1/activity', tags=['activity'])
 app.include_router(apps.router, prefix='/api/v1/apps', tags=['apps'])
 app.include_router(channels.router, prefix='/api/v1/channels', tags=['channels'])
 app.include_router(chats.router, prefix='/api/v1/chats', tags=['chats'])
 app.include_router(comments.router, prefix='/api/v1/comments', tags=['comments'])
 app.include_router(notes.router, prefix='/api/v1/notes', tags=['notes'])
+app.include_router(canvases.router, prefix='/api/v1/canvases', tags=['canvases'])
+app.include_router(artifacts.router, prefix='/api/v1/artifacts', tags=['artifacts'])
+app.include_router(pins.router, prefix='/api/v1/pins', tags=['pins'])
 app.include_router(search.router, prefix='/api/v1/search', tags=['search'])
 
 
@@ -858,11 +833,14 @@ app.include_router(notifications.router, prefix='/api/v1/notifications', tags=['
 app.include_router(knowledge.router, prefix='/api/v1/knowledge', tags=['knowledge'])
 app.include_router(prompts.router, prefix='/api/v1/prompts', tags=['prompts'])
 app.include_router(tools.router, prefix='/api/v1/tools', tags=['tools'])
+app.include_router(mcp.router, prefix='/api/v1/mcp', tags=['mcp'])
 app.include_router(skills.router, prefix='/api/v1/skills', tags=['skills'])
 
 app.include_router(memories.router, prefix='/api/v1/memories', tags=['memories'])
 app.include_router(folders.router, prefix='/api/v1/folders', tags=['folders'])
 app.include_router(groups.router, prefix='/api/v1/groups', tags=['groups'])
+app.include_router(teams.router, prefix='/api/v1/teams', tags=['teams'])
+app.include_router(tasks.router, prefix='/api/v1/tasks', tags=['tasks'])
 app.include_router(files.router, prefix='/api/v1/files', tags=['files'])
 app.include_router(functions.router, prefix='/api/v1/functions', tags=['functions'])
 app.include_router(evaluations.router, prefix='/api/v1/evaluations', tags=['evaluations'])
@@ -870,12 +848,20 @@ if ENABLE_ADMIN_ANALYTICS:
     app.include_router(analytics.router, prefix='/api/v1/analytics', tags=['analytics'])
 app.include_router(utils.router, prefix='/api/v1/utils', tags=['utils'])
 app.include_router(machines.router, prefix='/api/v1/machines', tags=['machines'])
+if ENABLE_RUNTIMES:
+    app.include_router(runtimes.router, prefix='/api/v1/runtimes', tags=['runtimes'])
 app.include_router(automations.router, prefix='/api/v1/automations', tags=['automations'])
 app.include_router(calendar.router, prefix='/api/v1/calendars', tags=['calendars'])
 
 # SCIM 2.0 API for identity management
 if ENABLE_SCIM:
     app.include_router(scim.router, prefix='/api/v1/scim/v2', tags=['scim'])
+
+# SAML 2.0 sign-in; imported only when configured, and mounted before /oauth/{provider}/login
+if SAML_IDP_METADATA_URL:
+    from open_webui.routers import saml
+
+    app.include_router(saml.router, prefix='/oauth/saml', tags=['saml'])
 
 
 # Chat Endpoints
@@ -951,7 +937,10 @@ async def get_models(
             )
         except Exception as exc:
             log.debug('Agent discovery unavailable: %s', type(exc).__name__)
-    return {'data': models}
+    try:
+        return JSONResponse({'data': models})
+    except (TypeError, ValueError):
+        return {'data': models}
 
 
 @app.get('/api/models/base')
@@ -1182,7 +1171,7 @@ async def chat_completion(
 
         model = agent_model or tether_model or request.app.state.MODELS[model_id]
         if tether_model is None:
-            model_info = await Models.get_model_by_id(model_id)
+            model_info = await get_model_info(request, model_id)
             missing_base_model = bool(
                 model_info and model_info.base_model_id and model_info.base_model_id not in request.app.state.MODELS
             )
@@ -1219,23 +1208,20 @@ async def chat_completion(
 
         # Read before the fallback below can rebind model to a different one.
         model_capabilities = ((model.get('info') or {}).get('meta') or {}).get('capabilities') or {}
+        # A model can turn off its chats' background tasks; capability keys are the task names.
+        if tasks:
+            tasks = {key: value and model_capabilities.get(key, True) for key, value in tasks.items()}
 
-        # Model params: global defaults as base, per-model overrides win
-        default_model_params = copy.deepcopy(await Config.get('models.default_params', {}) or {})
-        model_info_params = merge_model_params(
-            default_model_params,
-            model_info.params.model_dump() if model_info and model_info.params else {},
-        )
-        model_info_params.pop('model_controls', None)
+        default_params = await Config.get('models.default_params', {}) or {}
+        model_params = model_info.params.model_dump() if model_info and model_info.params else {}
         request_params = {key: value for key, value in (form_data.get('params') or {}).items() if value is not None}
+        form_data['params'] = request_params
         model_controls = request_params.pop('model_controls', {})
         if not isinstance(model_controls, dict):
             raise HTTPException(400, 'Model control options must be keyed by model.')
         model_controls = {} if form_data.get('automation_id') else model_controls
         if missing_base_model and model_controls.get(model_id):
             raise HTTPException(400, 'Model control options cannot be applied to the fallback model.')
-        if model_info_params or request_params:
-            form_data['params'] = merge_model_params(model_info_params, request_params)
 
         # Check base model existence for custom models
         if missing_base_model:
@@ -1244,28 +1230,6 @@ async def chat_completion(
             # Update model and form_data so routing uses the fallback model's type
             model = fallback_model
             form_data['model'] = fallback_model['id']
-
-        # Chat Params
-        stream_delta_chunk_size = form_data.get('params', {}).get('stream_delta_chunk_size')
-        reasoning_tags = form_data.get('params', {}).get('reasoning_tags')
-        compact_token_threshold = form_data.get('params', {}).get('compact_token_threshold')
-
-        # Model Params
-        if model_info_params.get('stream_response') is not None:
-            form_data['stream'] = model_info_params.get('stream_response')
-
-        # Providers only report token counts when asked, so ask on every caller's behalf.
-        if form_data.get('stream') and model_capabilities.get('usage'):
-            form_data['stream_options'] = {**(form_data.get('stream_options') or {}), 'include_usage': True}
-
-        if model_info_params.get('stream_delta_chunk_size'):
-            stream_delta_chunk_size = model_info_params.get('stream_delta_chunk_size')
-
-        if model_info_params.get('reasoning_tags') is not None:
-            reasoning_tags = model_info_params.get('reasoning_tags')
-
-        if model_info_params.get('compact_token_threshold') is not None:
-            compact_token_threshold = model_info_params.get('compact_token_threshold')
 
         # parent_id signals intent:
         #   null   → new chat (root message, no parent)
@@ -1294,9 +1258,17 @@ async def chat_completion(
         if any(str(assistant_message.get('model_id', '')).startswith('agent:') for assistant_message in message_ids):
             if agent_model is None or len(message_ids) != 1 or message_ids[0]['model_id'] != model_id:
                 raise HTTPException(400, 'Use one agent at a time in a conversation')
+
+        # Fail before the chat and its placeholders are written.
+        if not BYPASS_MODEL_ACCESS_CONTROL and (user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL):
+            target_model_ids = {assistant_message['model_id'] for assistant_message in message_ids} - {model_id}
+            for target_model_id in target_model_ids:
+                if target_model := request.app.state.MODELS.get(target_model_id):
+                    await check_model_access(user, target_model)
+
         chat_id = form_data.pop('chat_id', None) or ''
         chat_variables = form_data.pop('chat_variables', None)
-        existing_chat = await Chats.get_chat_by_id(chat_id) if is_saved_chat_id(chat_id) else None
+        existing_chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
         # Also when the user answers or writes in the sub-agent's own chat.
         request.state.subagent = bool(existing_chat and (existing_chat.meta or {}).get('type') == 'subagent')
         if existing_chat and existing_chat.user_id != user.id:
@@ -1309,8 +1281,9 @@ async def chat_completion(
         automation_id = form_data.pop('automation_id', None)
         from open_webui.utils.tool_permissions import resolve_tool_approval_mode
 
+        # A route must not change the tool permissions chosen for this chat.
         tool_approval_mode = await resolve_tool_approval_mode(
-            form_data.get('params', {}).get('tool_approval_mode'),
+            {**default_params, **model_params, **request_params}.get('tool_approval_mode'),
             is_channel_chat=chat_id.startswith('channel:'),
         )
         approval_resume = getattr(request.state, 'tool_approval_resume', None)
@@ -1345,33 +1318,21 @@ async def chat_completion(
                     [message for message in form_data.get('messages', []) if message.get('role') == 'system']
                 ),
                 'params': {
-                    **({'system': request_params['system']} if 'system' in request_params else {}),
+                    **request_params,
+                    'model_controls': model_controls,
                     'tool_approval_mode': tool_approval_mode,
                 },
                 'chat_variables': copy.deepcopy(chat_variables),
-            },
-            'model': model,
-            'params': {
-                'stream_delta_chunk_size': stream_delta_chunk_size,
-                'reasoning_tags': reasoning_tags,
-                'compact_token_threshold': compact_token_threshold,
-                'function_calling': (
-                    form_data.get('params', {}).get('function_calling')
-                    or model_info_params.get('function_calling')
-                    or 'native'
-                ),
-                'tool_approval_mode': tool_approval_mode,
-                'model_controls': model_controls,
             },
         }
 
         if is_new_chat:
             metadata['chat_id'] = str(uuid4())
 
-        # New replies are saved with their task and start in the same write as the turn.
+        # New replies are saved with their run and start in the same write as the turn.
         for assistant_message in message_ids:
             assistant_message['meta'] = {
-                **({'task_id': str(uuid4())} if metadata.get('session_id') else {}),
+                **({'run_id': str(uuid4())} if metadata.get('session_id') else {}),
                 'response_started_at': time.time(),
             }
             # Agent models disappear with their machine.
@@ -1384,7 +1345,7 @@ async def chat_completion(
                 metadata['chat_id'],
                 user.id,
                 session_id,
-                get_user_id_from_session_pool(session_id),
+                await get_user_id_from_session_pool(session_id),
                 create=True,
             ):
                 raise HTTPException(status_code=404, detail='Temporary chat expired or unavailable')
@@ -1395,6 +1356,7 @@ async def chat_completion(
         elif is_new_chat and agent_model:
             initial_title_generation = False  # Still give agent chats a first-message title.
 
+        reload_chat = False
         if metadata.get('chat_id') and user:
             chat_id = metadata['chat_id']
 
@@ -1566,7 +1528,7 @@ async def chat_completion(
                                 [
                                     file_item.get('id')
                                     for file_item in user_message_files
-                                    if file_item.get('type') == 'file'
+                                    if file_item.get('type') in ('file', 'filesystem')
                                 ],
                                 user.id,
                             )
@@ -1597,8 +1559,8 @@ async def chat_completion(
 
                         asyncio.create_task(run_initial_title_generation())
                 else:
-                    chat = await Chats.get_accessible_chat_by_id(chat_id, user, permission='write', chat=existing_chat)
-                    if not chat:
+                    chat = existing_chat
+                    if chat is None or not await Chats.has_chat_access(chat_id, user, permission='write', chat=chat):
                         raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
 
                     user_message = metadata.get('user_message') or {}
@@ -1640,8 +1602,8 @@ async def chat_completion(
                             for mid, message in turn['messages'].items()
                         }
                         await event_emitter({'type': 'chat:messages', 'data': turn})
-                        if queue and user_message.get('parentId') != parent_id:
-                            await event_emitter({'type': 'chat:reload'})
+                        if (queue and user_message.get('parentId') != parent_id) or metadata.get('automation_id'):
+                            reload_chat = True
                         user_message_id = user_message.get('id')
                         await emit_chat_list_event({**metadata, 'message_id': user_message_id}, chat_id)
                         for message_id, message in turn['messages'].items():
@@ -1689,7 +1651,11 @@ async def chat_completion(
                         await Chats.insert_chat_files(
                             chat_id,
                             user_message.get('id'),
-                            [file.get('id') for file in user_message_files if file.get('type') == 'file'],
+                            [
+                                file.get('id')
+                                for file in user_message_files
+                                if file.get('type') in ('file', 'filesystem')
+                            ],
                             user.id,
                         )
 
@@ -1705,8 +1671,8 @@ async def chat_completion(
             detail=str(e),
         )
 
-    async def continue_assistant_message(message_id, task_id):
-        """Mark a continued assistant message as running under its new task, before the task starts."""
+    async def continue_assistant_message(message_id, run_id):
+        """Mark a continued assistant message as running under its new run, before the run starts."""
         if not (is_saved_chat_id(metadata.get('chat_id')) and metadata.get('assistant_message_id')):
             return
         async with Chats.edit_message_output(metadata['chat_id'], message_id) as message:
@@ -1715,8 +1681,8 @@ async def chat_completion(
                 # A historical response without a recorded start remains unknown.
                 response_meta = dict(message.get('meta') or {})
                 response_meta.pop('response_ended_at', None)
-                if task_id:
-                    response_meta['task_id'] = task_id
+                if run_id:
+                    response_meta['run_id'] = run_id
                 message['meta'] = response_meta
                 message['done'] = False
                 message['error'] = None
@@ -1727,17 +1693,38 @@ async def chat_completion(
         error_detail = None
         try:
             try:
-                target = (
-                    model_info if form_data['model'] == model_id else await Models.get_model_by_id(form_data['model'])
-                )
-                controls = target.params.model_dump().get('model_controls', {}) if target else {}
+                routed = model.get('owned_by') == 'router'
+                if routed:
+                    model = await route_chat_model(request, form_data, user, metadata, model)
+
+                target_params = model_params
+                capabilities = model_capabilities
+                if form_data['model'] != model_id:
+                    target = await get_model_info(request, form_data['model'])
+                    target_params = target.params.model_dump() if target and target.params else {}
+
+                controls = target_params.get('model_controls', {})
                 if model.get('agent'):
                     controls = model.get('info', {}).get('params', {}).get('model_controls', {})
-                form_data['params'] = apply_model_controls(
-                    copy.deepcopy(form_data.get('params') or {}),
-                    controls,
-                    model_controls.get(form_data['model'], {}),
-                )
+
+                # A fallback replaces only the missing base, keeping the requested preset.
+                if routed or metadata['model_id'] != model_id:
+                    capabilities = ((model.get('info') or {}).get('meta') or {}).get('capabilities') or {}
+                    if tasks:
+                        tasks = {key: value and capabilities.get(key, True) for key, value in tasks.items()}
+                else:
+                    target_params = model_params
+
+                preset = merge_model_params(default_params, target_params)
+                metadata['model'] = model
+                metadata['params'] = {
+                    **apply_chat_model_params(form_data, preset, controls, model_controls.get(form_data['model'], {})),
+                    'tool_approval_mode': tool_approval_mode,
+                    'model_controls': model_controls,
+                }
+                if form_data.get('stream') and capabilities.get('usage'):
+                    form_data['stream_options'] = {**(form_data.get('stream_options') or {}), 'include_usage': True}
+
                 ctx = None
                 if is_new_chat:
                     await initialize_machine_directory(
@@ -1766,7 +1753,7 @@ async def chat_completion(
                 if paused:
                     return {'status': True, 'chat_id': metadata.get('chat_id'), 'paused': True}
                 # Titled after routing, on the model the router picked.
-                if is_new_chat and tasks and TASKS.TITLE_GENERATION in tasks and model.get('owned_by') == 'router':
+                if is_new_chat and tasks and TASKS.TITLE_GENERATION in tasks and routed:
                     title_tasks = {TASKS.TITLE_GENERATION: tasks.pop(TASKS.TITLE_GENERATION)}
                     title_ctx = await build_chat_response_context(
                         request, form_data, user, model, metadata, title_tasks, []
@@ -1810,7 +1797,7 @@ async def chat_completion(
                                     message['done'] = True
                         event_emitter = await get_event_emitter(metadata)
                         if event_emitter:
-                            await event_emitter({'type': 'chat:tasks:cancel'})
+                            await event_emitter({'type': 'chat:runs:cancel'})
 
                     await asyncio.shield(emit_cancel_event())
                 except Exception:
@@ -1877,10 +1864,10 @@ async def chat_completion(
             # Deregister this task, then emit chat:active=false if no others remain
             try:
                 chat_id = metadata.get('chat_id')
-                task_id = metadata.get('task_id')
-                if chat_id and task_id:
-                    await cleanup_task(request.app.state.redis, task_id, chat_id)
-                    if not await has_active_tasks(request.app.state.redis, chat_id):
+                run_id = metadata.get('run_id')
+                if chat_id and run_id:
+                    await cleanup_run(request.app.state.redis, run_id, chat_id)
+                    if not await has_active_runs(request.app.state.redis, chat_id):
                         event_emitter = await get_event_emitter(metadata, update_db=False)
                         if event_emitter:
                             try:
@@ -1905,7 +1892,7 @@ async def chat_completion(
                 if (
                     chat_id
                     and getattr(request.state, 'internal', False) is not True
-                    and not await has_active_tasks(request.app.state.redis, chat_id)
+                    and not await has_active_runs(request.app.state.redis, chat_id)
                 ):
                     from open_webui.utils.subagents import get_pending_run, process_pending_internal_messages
 
@@ -1917,7 +1904,7 @@ async def chat_completion(
 
     # Fan out: one task per model
     if metadata.get('session_id') and metadata.get('chat_id'):
-        chat_tasks = {}
+        chat_runs = {}
         subagent_results = []
         is_internal = getattr(request.state, 'internal', False) is True
         chat_id = metadata['chat_id']
@@ -1937,11 +1924,11 @@ async def chat_completion(
                 'model_id': assistant_message['model_id'],
                 'chat_context': copy.deepcopy(metadata['chat_context']),
                 'message_id': assistant_message_id,
-                'task_id': assistant_message['meta']['task_id'],
+                'run_id': assistant_message['meta']['run_id'],
             }
 
-            # New replies were saved with their task; a continuation is saved before its task runs.
-            await continue_assistant_message(assistant_message_id, assistant_message['meta']['task_id'])
+            # New replies were saved with their run; a continuation is saved before its run starts.
+            await continue_assistant_message(assistant_message_id, assistant_message['meta']['run_id'])
 
             # Per-model form_data: own model
             model_form_data = {
@@ -1972,24 +1959,24 @@ async def chat_completion(
                 subagent_results.append(await process)
                 continue
 
-            task_id, task = await create_task(
+            run_id, task = await create_run(
                 request.app.state.redis,
                 process,
                 id=chat_id,
-                task_id=per_model_metadata['task_id'],
+                run_id=per_model_metadata['run_id'],
             )
-            chat_tasks[task_id] = task
+            chat_runs[run_id] = task
 
         if is_internal:
             return {
                 'status': True,
-                'task_ids': [],
+                'run_ids': [],
                 'chat_id': chat_id,
                 'results': subagent_results,
             }
 
         # Emit chat:active=true
-        if chat_tasks:
+        if chat_runs:
             event_emitter = await get_event_emitter(
                 {**metadata, 'message_id': message_ids[0]['message_id']},
                 update_db=False,
@@ -1997,14 +1984,16 @@ async def chat_completion(
             if event_emitter:
                 folder_id = metadata.get('folder_id') or await Chats.get_chat_folder_id(chat_id, user.id)
                 await event_emitter({'type': 'chat:active', 'data': {'active': True, 'folder_id': folder_id}})
+                if reload_chat:
+                    await event_emitter({'type': 'chat:reload'})
 
         # Automation chat runs must finish before their caller records success.
-        if metadata.get('automation_id') and is_saved_chat_id(chat_id):
-            await asyncio.gather(*chat_tasks.values())
+        if metadata.get('automation_id'):
+            await asyncio.gather(*chat_runs.values())
 
         return {
             'status': True,
-            'task_ids': list(chat_tasks),
+            'run_ids': list(chat_runs),
             'chat_id': chat_id,
         }
     else:
@@ -2012,7 +2001,7 @@ async def chat_completion(
         metadata['message_id'] = message_ids[0]['message_id']
         try:
             if metadata['message_id']:
-                await continue_assistant_message(metadata['message_id'], message_ids[0]['meta'].get('task_id'))
+                await continue_assistant_message(metadata['message_id'], message_ids[0]['meta'].get('run_id'))
             return await process_chat(request, form_data, user, metadata, model, tasks)
         except HTTPException:
             raise
@@ -2032,11 +2021,10 @@ async def resolve_chat_message_tool_call(
     message_id: str,
     form_data: ResolveToolCallForm,
     user=Depends(get_verified_user),
-    db: AsyncSession = Depends(get_async_session),
 ):
-    resolution = await resolve_tool_call_output(id, message_id, form_data, user, db=db)
+    resolution = await resolve_tool_call_output(id, message_id, form_data, user)
     if resolution['resume'] is None:
-        return {'status': True, 'chat_id': id, 'message_id': message_id, 'task_ids': []}
+        return {'status': True, 'chat_id': id, 'message_id': message_id, 'run_ids': []}
     request.state.tool_approval_resume = (id, message_id, resolution['resume'])
     try:
         payload = await build_tool_approval_resume_payload(id, message_id, chat=resolution['chat'])
@@ -2169,7 +2157,7 @@ async def generate_messages(
         log.warning('Unable to count Anthropic input tokens for model %s', requested_model, exc_info=True)
 
     model_id = requested_model
-    model_info = await Models.get_model_by_id(model_id)
+    model_info = await get_model_info(request, model_id)
     if model_info and model_info.base_model_id:
         model_id = model_info.base_model_id
 
@@ -2260,43 +2248,44 @@ async def chat_action(request: Request, action_id: str, form_data: dict, user=De
         )
 
 
-@app.post('/api/tasks/stop/{task_id}')
-async def stop_task_endpoint(request: Request, task_id: str, user=Depends(get_admin_user)):
+# A run is a model reply (or sub-agent run) still generating in a chat.
+@app.post('/api/v1/runs/{run_id}/cancel')
+async def cancel_run_endpoint(request: Request, run_id: str, user=Depends(get_admin_user)):
     try:
-        result = await stop_task(request.app.state.redis, task_id)
+        result = await stop_run(request.app.state.redis, run_id)
         return result
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
-@app.get('/api/tasks')
-async def list_tasks_endpoint(request: Request, user=Depends(get_admin_user)):
-    return {'tasks': await list_tasks(request.app.state.redis)}
+@app.get('/api/v1/runs')
+async def list_runs_endpoint(request: Request, user=Depends(get_admin_user)):
+    return {'runs': await list_runs(request.app.state.redis)}
 
 
-@app.get('/api/tasks/chat/{chat_id:path}')
-async def list_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=Depends(get_verified_user)):
+@app.get('/api/v1/chats/{chat_id:path}/runs')
+async def list_runs_by_chat_id_endpoint(request: Request, chat_id: str, user=Depends(get_verified_user)):
     socket_id = get_temporary_chat_session_id(chat_id)
     if socket_id:
         owner = await get_temporary_chat(request.app.state.redis, chat_id)
-        owner_id = owner['user_id'] if owner else get_user_id_from_session_pool(socket_id)
+        owner_id = owner['user_id'] if owner else await get_user_id_from_session_pool(socket_id)
         if owner_id != user.id and not (user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS):
-            return {'task_ids': []}
+            return {'run_ids': []}
     else:
         chat = await Chats.get_accessible_chat_by_id(chat_id, user, permission='write')
         if chat is None:
-            return {'task_ids': []}
+            return {'run_ids': []}
 
-    task_ids = await list_task_ids_by_item_id(request.app.state.redis, chat_id)
+    run_ids = await list_run_ids_by_item_id(request.app.state.redis, chat_id)
 
     if not socket_id:
-        task_ids = await Chats.filter_task_ids_by_user_id(chat, user.id, task_ids)
+        run_ids = await Chats.filter_run_ids_by_user_id(chat, user.id, run_ids)
 
-    log.debug('Task IDs for chat %s: %s', chat_id, task_ids)
-    return {'task_ids': task_ids}
+    log.debug('Run IDs for chat %s: %s', chat_id, run_ids)
+    return {'run_ids': run_ids}
 
 
-@app.post('/api/tasks/chat/{chat_id:path}/resume')
+@app.post('/api/v1/chats/{chat_id:path}/runs/resume')
 async def resume_temporary_chat(request: Request, chat_id: str, form_data: dict, user=Depends(get_verified_user)):
     session_id = form_data.get('session_id')
     if not isinstance(session_id, str) or not await register_temporary_chat_session(
@@ -2304,23 +2293,23 @@ async def resume_temporary_chat(request: Request, chat_id: str, form_data: dict,
         chat_id,
         user.id,
         session_id,
-        get_user_id_from_session_pool(session_id),
+        await get_user_id_from_session_pool(session_id),
         create=True,
     ):
         raise HTTPException(status_code=404, detail='Temporary chat expired or unavailable')
     return {
-        'task_ids': await list_task_ids_by_item_id(request.app.state.redis, chat_id),
+        'run_ids': await list_run_ids_by_item_id(request.app.state.redis, chat_id),
         'streams': await get_response_streams_by_chat_id(request.app.state.redis, chat_id),
     }
 
 
-@app.post('/api/tasks/chat/{chat_id:path}/stop')
-async def stop_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=Depends(get_verified_user)):
+@app.post('/api/v1/chats/{chat_id:path}/runs/cancel')
+async def cancel_runs_by_chat_id_endpoint(request: Request, chat_id: str, user=Depends(get_verified_user)):
     socket_id = get_temporary_chat_session_id(chat_id)
     chat = None
     if socket_id:
         owner = await get_temporary_chat(request.app.state.redis, chat_id)
-        owner_id = owner['user_id'] if owner else get_user_id_from_session_pool(socket_id)
+        owner_id = owner['user_id'] if owner else await get_user_id_from_session_pool(socket_id)
         if owner_id != user.id and not (user.role == 'admin' and ENABLE_ADMIN_CHAT_ACCESS):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     else:
@@ -2328,16 +2317,16 @@ async def stop_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=De
         if chat is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     if socket_id:
-        result = await stop_item_tasks(request.app.state.redis, chat_id)
+        result = await stop_item_runs(request.app.state.redis, chat_id)
     else:
-        task_ids = await Chats.filter_task_ids_by_user_id(
-            chat, user.id, await list_task_ids_by_item_id(request.app.state.redis, chat_id)
+        run_ids = await Chats.filter_run_ids_by_user_id(
+            chat, user.id, await list_run_ids_by_item_id(request.app.state.redis, chat_id)
         )
-        result = {'status': True, 'message': 'No tasks found.'}
-        for task_id in task_ids:
-            result = await stop_task(request.app.state.redis, task_id)
+        result = {'status': True, 'message': 'No runs found.'}
+        for run_id in run_ids:
+            result = await stop_run(request.app.state.redis, run_id)
 
-    if not socket_id and str(result.get('message', '')).startswith('No tasks found'):
+    if not socket_id and str(result.get('message', '')).startswith('No runs found'):
         messages_map = await Chats.get_messages_map_by_chat_id(chat_id) or {}
         for message_id, message in messages_map.items():
             if (message.get('user_id') or chat.user_id) != user.id:
@@ -2377,7 +2366,7 @@ async def stop_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=De
             )
             if event_emitter:
                 await event_emitter({'type': 'chat:completion', 'data': {'done': True, 'output': output}})
-                await event_emitter({'type': 'chat:tasks:cancel'})
+                await event_emitter({'type': 'chat:runs:cancel'})
                 await event_emitter({'type': 'chat:active', 'data': {'active': False}})
 
     return result
@@ -2410,13 +2399,7 @@ async def get_app_config(request: Request):
                 detail='Invalid token',
             )
         if data is not None and 'id' in data:
-            try:
-                if await is_valid_token(data, request.app.state.redis):
-                    user = await Users.get_user_by_id(data['id'])
-            except HTTPException as e:
-                # A deleted or deactivated account gets the public config
-                if e.status_code != status.HTTP_401_UNAUTHORIZED:
-                    raise
+            user = await get_token_user(data, via_cookie=not auth_header)
 
     group_defaults = None
     if user is not None and user.role in ('admin', 'user'):
@@ -2429,7 +2412,7 @@ async def get_app_config(request: Request):
         onboarding = not await Users.has_users()
 
     license_metadata = getattr(app.state, 'LICENSE_METADATA', None)
-    user_count = await Users.get_num_users() if license_metadata else None
+    user_count = await Users.get_num_users() if user is not None else None
     config = await Config.get_many(
         'oauth.enable',
         'oauth.auto_redirect',
@@ -2443,8 +2426,15 @@ async def get_app_config(request: Request):
         'folders.max_file_count',
         'channels.enable',
         'channels.encryption.enable',
+        'teams.enable',
+        'tasks.enable',
+        'canvas.enable',
+        'artifacts.enable',
         'apps.enable',
         'calendar.enable',
+        'calendar.subscriptions.enable',
+        'calendar.publishing.enable',
+        'calendar.caldav.enable',
         'automations.enable',
         'automations.webhooks.enable',
         'notes.enable',
@@ -2460,10 +2450,10 @@ async def get_app_config(request: Request):
         'code_interpreter.enable',
         'image_generation.enable',
         'video_generation.enable',
-        'task.autocomplete.enable',
-        'task.title.enable',
-        'task.follow_up.enable',
-        'task.tags.enable',
+        'system_model.autocomplete.enable',
+        'system_model.title.enable',
+        'system_model.follow_up.enable',
+        'system_model.tags.enable',
         'ui.enable_community_sharing',
         'ui.enable_message_rating',
         'ui.enable_user_webhooks',
@@ -2472,6 +2462,8 @@ async def get_app_config(request: Request):
         'onedrive.enable',
         'memories.enable',
         'subagents.enable',
+        'tether.enable',
+        'skills.lazy_loading.enable',
         'ui.default_models',
         'ui.default_pinned_models',
         'ui.default_interface_settings',
@@ -2521,8 +2513,11 @@ async def get_app_config(request: Request):
         },
         'features': {
             'slim': USE_SLIM,
-            'auth_sessions': True,
-            'tether': ENABLE_WEBSOCKET_SUPPORT and (UVICORN_WORKERS == 1 or bool(REDIS_URL)),
+            'auth_sessions': ENABLE_BEARER_SESSIONS,
+            'browser_session_idle_timeout': BROWSER_SESSION_IDLE_SECONDS,
+            'tether': ENABLE_WEBSOCKET_SUPPORT
+            and (UVICORN_WORKERS == 1 or bool(REDIS_URL))
+            and (await can_use_tether(user) if user else config.get('tether.enable')),
             # Public: required by login/signup page pre-auth
             'auth': WEBUI_AUTH,
             'auth_trusted_header': bool(WEBUI_AUTH_TRUSTED_EMAIL_HEADER),
@@ -2542,6 +2537,7 @@ async def get_app_config(request: Request):
                     'enable_api_keys': config.get('auth.enable_api_keys'),
                     'enable_password_change_form': config.get('ui.enable_password_change_form'),
                     'enable_version_update_check': ENABLE_VERSION_UPDATE_CHECK,
+                    'offline_mode': OFFLINE_MODE,
                     'enable_pyodide_file_persistence': ENABLE_PYODIDE_FILE_PERSISTENCE,
                     'enable_public_active_users_count': ENABLE_PUBLIC_ACTIVE_USERS_COUNT,
                     'enable_easter_eggs': ENABLE_EASTER_EGGS,
@@ -2549,14 +2545,22 @@ async def get_app_config(request: Request):
                     'enable_tools': ENABLE_TOOLS,
                     'enable_functions': ENABLE_FUNCTIONS,
                     'enable_tool_servers': ENABLE_TOOL_SERVERS,
+                    'enable_runtimes': ENABLE_RUNTIMES,
                     'enable_machines': ENABLE_TOOL_SERVERS
                     and any(connection.get('enabled', True) for connection in config.get('machines.connections') or []),
                     'enable_folders': config.get('folders.enable'),
                     'folder_max_file_count': config.get('folders.max_file_count'),
                     'enable_channels': config.get('channels.enable'),
+                    'enable_teams': config.get('teams.enable'),
+                    'enable_tasks': config.get('tasks.enable'),
+                    'enable_canvas': config.get('canvas.enable'),
+                    'enable_artifacts': config.get('artifacts.enable'),
                     'enable_encrypted_channels': config.get('channels.encryption.enable'),
                     'enable_apps': config.get('apps.enable'),
                     'enable_calendar': config.get('calendar.enable'),
+                    'enable_calendar_subscriptions': config.get('calendar.subscriptions.enable'),
+                    'enable_calendar_publishing': config.get('calendar.publishing.enable'),
+                    'enable_calendar_caldav': config.get('calendar.caldav.enable'),
                     'enable_automations': config.get('automations.enable'),
                     'enable_automation_webhooks': config.get('automations.webhooks.enable'),
                     'enable_notes': config.get('notes.enable'),
@@ -2574,10 +2578,10 @@ async def get_app_config(request: Request):
                     'enable_code_interpreter': config.get('code_interpreter.enable'),
                     'enable_image_generation': config.get('image_generation.enable'),
                     'enable_video_generation': config.get('video_generation.enable'),
-                    'enable_autocomplete_generation': config.get('task.autocomplete.enable'),
-                    'enable_title_generation': config.get('task.title.enable'),
-                    'enable_follow_up_generation': config.get('task.follow_up.enable'),
-                    'enable_tags_generation': config.get('task.tags.enable'),
+                    'enable_autocomplete_generation': config.get('system_model.autocomplete.enable'),
+                    'enable_title_generation': config.get('system_model.title.enable'),
+                    'enable_follow_up_generation': config.get('system_model.follow_up.enable'),
+                    'enable_tags_generation': config.get('system_model.tags.enable'),
                     'enable_community_sharing': config.get('ui.enable_community_sharing'),
                     'enable_message_rating': config.get('ui.enable_message_rating'),
                     'enable_user_webhooks': config.get('ui.enable_user_webhooks'),
@@ -2589,6 +2593,7 @@ async def get_app_config(request: Request):
                     'enable_onedrive_integration': config.get('onedrive.enable'),
                     'enable_memories': config.get('memories.enable'),
                     'enable_subagents': config.get('subagents.enable'),
+                    'enable_skill_lazy_loading': config.get('skills.lazy_loading.enable'),
                     **(
                         {
                             'enable_onedrive_personal': ENABLE_ONEDRIVE_PERSONAL,
@@ -2667,7 +2672,7 @@ async def get_app_config(request: Request):
                     {
                         'active_entries': user_count,
                     }
-                    if user.role == 'admin' and user_count is not None
+                    if user.role == 'admin' and license_metadata
                     else {}
                 ),
             }
@@ -2828,14 +2833,20 @@ async def get_app_latest_release_version(user=Depends(get_verified_user)):
         timeout = aiohttp.ClientTimeout(total=1)
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
             async with session.get(
-                'https://api.github.com/repos/open-webui/open-webui/releases/latest',
+                'https://update.openwebui.com/v1/latest',
+                headers={'User-Agent': f'open-webui/{VERSION}'},
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
             ) as response:
                 response.raise_for_status()
                 data = await response.json()
-                latest_version = data['tag_name']
 
-                return {'current': VERSION, 'latest': latest_version[1:]}
+                # Include the changelog so admins can tell when an update fixes a vulnerability.
+                return {
+                    'current': VERSION,
+                    'latest': data['latest'],
+                    'released_at': data.get('released_at'),
+                    'notes': data.get('notes', ''),
+                }
     except Exception as e:
         log.warning(f'Version update check failed: {e}')
         return {'current': VERSION, 'latest': None}
@@ -2861,7 +2872,7 @@ async def get_current_usage(user=Depends(get_verified_user)):
             )
 
         return {
-            'model_ids': get_models_in_use(),
+            'model_ids': await get_models_in_use(),
             'user_count': await Users.get_active_user_count(),
         }
     except HTTPException:
@@ -2953,6 +2964,10 @@ async def register_client(request, client_id: str) -> bool:
                 oauth_client_id=oauth_client_id,
                 oauth_client_secret=oauth_client_secret,
                 oauth_scope=oauth_scope,
+            )
+        elif auth_type == 'oauth_2.1_cimd':
+            oauth_client_info = await get_oauth_client_info_with_client_id_metadata_document(
+                request, client_id, server_url, oauth_scope=oauth_scope
             )
         else:
             oauth_client_info = await get_oauth_client_info_with_dynamic_client_registration(
@@ -3046,6 +3061,20 @@ async def oauth_client_authorize(
     return await oauth_client_manager.handle_authorize(request, client_id=client_id, user_id=user.id)
 
 
+@app.get('/oauth/clients/{client_id}/metadata')
+async def oauth_client_metadata(client_id: str):
+    """The Client ID Metadata Document an authorization server fetches for a CIMD connector."""
+    if not ENABLE_TOOL_SERVERS:
+        raise HTTPException(status_code=403, detail='Tool servers are disabled')
+
+    client_info = await oauth_client_manager.get_client_info(client_id)
+    document = get_client_id_metadata_document(client_info) if client_info else None
+    if document is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND)
+
+    return document
+
+
 @app.get('/oauth/clients/{client_id}/callback')
 async def oauth_client_callback(
     client_id: str,
@@ -3060,6 +3089,11 @@ async def oauth_client_callback(
         client_id=client_id,
         response=response,
     )
+
+
+@app.get('/oauth/{provider}/reauth')
+async def oauth_reauthenticate(provider: str, request: Request):
+    return await oauth_manager.handle_login(request, provider, reauthenticate=True)
 
 
 @app.get('/oauth/{provider}/login')
@@ -3126,7 +3160,8 @@ async def get_manifest_json():
             'description': f'{app.state.WEBUI_NAME} is an open, extensible, user-friendly interface for AI that adapts to your workflow.',
             'start_url': '/',
             'display': 'standalone',
-            'background_color': '#343541',
+            'background_color': '#121212',
+            'theme_color': '#121212',
             'icons': [
                 # LICENSE covers this Open WebUI install icon.
                 # Do not alter, remove, obscure, or replace it except as LICENSE permits:
@@ -3244,7 +3279,14 @@ async def readiness_check():
 @app.get('/health/db')
 async def check_db_health():
     """Verify database connectivity by issuing a lightweight ping."""
-    await async_db_ping()
+    try:
+        await async_db_ping()
+    except Exception as e:
+        log.warning('Health check DB ping failed: %r', e)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Database not ready',
+        )
     return {'status': True}
 
 
@@ -3255,6 +3297,11 @@ mimetypes.add_type('text/javascript', '.mjs')
 mimetypes.add_type('application/wasm', '.wasm')
 # Python before 3.13 only knows .webp from /etc/mime.types, which the Docker image does not ship
 mimetypes.add_type('image/webp', '.webp')
+
+mimetypes.add_type('font/ttf', '.ttf')
+mimetypes.add_type('font/otf', '.otf')
+mimetypes.add_type('font/woff', '.woff')
+mimetypes.add_type('font/woff2', '.woff2')
 
 # Serve build-time static assets (CSS, JS, images, favicon, etc.)
 app.mount('/static', StaticFiles(directory=STATIC_DIR), name='static')

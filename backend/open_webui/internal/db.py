@@ -310,7 +310,7 @@ def _json_codec_kwargs(kwargs: dict) -> dict:
     """Default an engine to JSONCodec for native ``JSON`` columns.
 
     Unlike ``JSONField``, those serialize through the engine, which otherwise uses
-    stdlib ``json``. With ``ENABLE_ORJSON`` off JSONCodec is stdlib ``json`` anyway.
+    stdlib ``json``. With ``ENABLE_JITER`` off JSONCodec is stdlib ``json`` anyway.
     """
     kwargs.setdefault('json_serializer', dumps_json_for_db)
     kwargs.setdefault('json_deserializer', JSONCodec.loads)
@@ -504,6 +504,18 @@ if sys.platform == 'win32' and _is_postgres_url(DATABASE_URL):
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 if 'sqlite' in ASYNC_SQLALCHEMY_DATABASE_URL:
+    # A full pool keeps the database and WAL files open per connection, past the common soft limit of 1024 files.
+    # Raise the soft limit to the hard limit, as the Go runtime does at startup.
+    if sys.platform != 'win32':
+        import resource
+
+        _soft_limit, _hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if _soft_limit < _hard_limit:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (_hard_limit, _hard_limit))
+            except (ValueError, OSError):
+                log.warning('Open file limit stays at %s', _soft_limit)
+
     # Generous default — async coroutines + no session sharing = high connection demand.
     # No pool_pre_ping: a local SQLite file cannot drop connections, and the
     # ping costs a worker-thread hop plus a SELECT 1 on every checkout.
@@ -575,8 +587,8 @@ async def get_async_db():
 
 @asynccontextmanager
 async def get_async_db_context(db: AsyncSession | None = None):
-    """Async context manager that reuses an existing session if provided and session sharing is enabled."""
-    if isinstance(db, AsyncSession) and DATABASE_ENABLE_SESSION_SHARING:
+    """Reuse an existing session when session sharing is enabled or a transaction is open, to avoid pool deadlocks."""
+    if isinstance(db, AsyncSession) and (DATABASE_ENABLE_SESSION_SHARING or db.in_transaction()):
         yield db
     else:
         async with get_async_db() as session:

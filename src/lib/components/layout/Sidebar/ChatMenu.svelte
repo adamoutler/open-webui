@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { getContext, setContext, tick } from 'svelte';
 
@@ -15,8 +16,10 @@
 		getChatPinnedStatusById,
 		toggleChatPinnedStatusById
 	} from '$lib/apis/chats';
-	import { chats, folders, settings, theme, user, visibleControls } from '$lib/stores';
-	import { createMessagesList } from '$lib/utils';
+	import { chats, config, folders, settings, theme, user, visibleControls } from '$lib/stores';
+	import type { FolderDetails } from '$lib/stores/folderStates';
+	import { movePin } from '$lib/stores/pins';
+	import { createMessagesList, removeAllDetails } from '$lib/utils';
 	import { saveChatPdf, saveTextPdf } from '$lib/utils/pdf';
 	import { getOutputText } from '$lib/components/chat/Messages/structuredOutput';
 	import ArchiveBoxIcon from '$lib/components/icons/ArchiveBox.svelte';
@@ -25,6 +28,7 @@
 	import EditPencilIcon from './icons/EditPencil.svelte';
 	import FolderIcon from '$lib/components/icons/Folder.svelte';
 	import Messages from '$lib/components/chat/Messages.svelte';
+	import MoveIcon from './icons/Move.svelte';
 	import PinIcon from './icons/Pin.svelte';
 	import PinSlashIcon from './icons/PinSlash.svelte';
 	import ShareIcon from './icons/Share.svelte';
@@ -46,10 +50,12 @@
 	export let markUnreadHandler: Function = () => {};
 
 	export let chatId = '';
+	export let inFolder = false;
 	export let archived = false;
 	export let readonly = false;
 
 	let show = false;
+	let dropdown: Dropdown;
 	let pinned = false;
 
 	let chat = null;
@@ -61,19 +67,20 @@
 	}) => void | Promise<void> = () => {};
 
 	const pinHandler = async () => {
-		const chat = await toggleChatPinnedStatusById(localStorage.token, chatId);
+		const chat = await toggleChatPinnedStatusById(getAccessToken(), chatId);
+		if (chat.pinned) await movePin(getAccessToken(), chatId);
 		await onPinChange(chat);
 	};
 
 	const checkPinned = async () => {
-		pinned = await getChatPinnedStatusById(localStorage.token, chatId);
+		pinned = await getChatPinnedStatusById(getAccessToken(), chatId);
 	};
 
 	const getChatAsText = async (chat) => {
 		const history = chat.chat.history;
 		const messages = createMessagesList(history, history.currentId);
 		const chatText = messages.reduce((a, message, i, arr) => {
-			const content = getOutputText(message.output) || message.content || '';
+			const content = getOutputText(message.output) || removeAllDetails(message.content ?? '');
 			return `${a}### ${message.role.toUpperCase()}\n${content}\n\n`;
 		}, '');
 
@@ -81,7 +88,7 @@
 	};
 
 	const downloadTxt = async () => {
-		const chat = await getChatById(localStorage.token, chatId);
+		const chat = await getChatById(getAccessToken(), chatId);
 		if (!chat) {
 			return;
 		}
@@ -95,7 +102,7 @@
 	};
 
 	const downloadPdf = async () => {
-		chat = await getChatById(localStorage.token, chatId);
+		chat = await getChatById(getAccessToken(), chatId);
 		if (!chat) {
 			return;
 		}
@@ -116,7 +123,7 @@
 	};
 
 	const downloadJSONExport = async () => {
-		const chat = await getChatById(localStorage.token, chatId);
+		const chat = await getChatById(getAccessToken(), chatId);
 
 		if (chat) {
 			let blob = new Blob([JSON.stringify([chat])], {
@@ -125,6 +132,10 @@
 			saveAs(blob, `chat-export-${Date.now()}.json`);
 		}
 	};
+
+	$: ownFolders = ($folders as FolderDetails[])
+		.filter((folder) => folder.user_id === $user?.id)
+		.sort((a, b) => b.updated_at - a.updated_at);
 
 	$: if (show && !readonly) {
 		checkPinned();
@@ -153,6 +164,7 @@
 {/if}
 
 <Dropdown
+	bind:this={dropdown}
 	closeOnSelect
 	bind:show
 	onOpenChange={(state) => {
@@ -200,6 +212,7 @@
 						draggable="false"
 						class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 w-full"
 						on:click={() => {
+							dropdown.close();
 							downloadJSONExport();
 						}}
 					>
@@ -211,6 +224,7 @@
 						draggable="false"
 						class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 w-full"
 						on:click={() => {
+							dropdown.close();
 							downloadTxt();
 						}}
 					>
@@ -222,6 +236,7 @@
 						draggable="false"
 						class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 select-none w-full"
 						on:click={() => {
+							dropdown.close();
 							toast.promise(downloadPdf(), {
 								loading: $i18n.t('Preparing download...'),
 								error: $i18n.t('Download failed')
@@ -291,7 +306,7 @@
 					</button>
 				{/if}
 
-				{#if chatId && $folders.length > 0}
+				{#if chatId && (inFolder || ownFolders.length > 0)}
 					<DropdownSub contentClass="select-none z-50 max-h-52 overflow-y-auto scrollbar-hidden">
 						<button
 							role="menuitem"
@@ -299,16 +314,30 @@
 							draggable="false"
 							class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 select-none w-full"
 						>
-							<FolderIcon className="size-3.5" />
+							<MoveIcon className="size-3.5" />
 							<div class="flex items-center">{$i18n.t('Move')}</div>
 						</button>
 
-						{#each $folders.sort((a, b) => b.updated_at - a.updated_at) as folder}
+						{#if inFolder}
+							<button
+								role="menuitem"
+								draggable="false"
+								class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 w-full"
+								on:click={() => {
+									dropdown.close();
+									moveChatHandler(chatId, null);
+								}}
+							>
+								<div class="flex items-center">{$i18n.t('No folder')}</div>
+							</button>
+						{/if}
+						{#each ownFolders as folder}
 							<button
 								role="menuitem"
 								draggable="false"
 								class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 overflow-hidden w-full"
 								on:click={() => {
+									dropdown.close();
 									moveChatHandler(chatId, folder.id);
 								}}
 							>
@@ -337,20 +366,24 @@
 						</div>
 					</button>
 				{/if}
+			{/if}
 
-				{#if $user?.role === 'admin' || ($user?.permissions?.chat?.delete ?? true)}
-					<button
-						role="menuitem"
-						draggable="false"
-						class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 w-full"
-						on:click={() => {
-							deleteHandler();
-						}}
-					>
-						<TrashIcon className="size-3.5" strokeWidth="1.5" />
-						<div class="flex items-center">{$i18n.t('Delete')}</div>
-					</button>
+			{#if $user?.role === 'admin' ? !readonly || $config?.features?.enable_admin_chat_access : !readonly && ($user?.permissions?.chat?.delete ?? true)}
+				{#if readonly}
+					<hr class="border-base-50/30 dark:border-base-800/30 mx-1 my-0.5" />
 				{/if}
+
+				<button
+					role="menuitem"
+					draggable="false"
+					class="flex h-[1.6875rem] gap-2 items-center rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-100 dark:hover:bg-base-900 w-full"
+					on:click={() => {
+						deleteHandler();
+					}}
+				>
+					<TrashIcon className="size-3.5" strokeWidth="1.5" />
+					<div class="flex items-center">{$i18n.t('Delete')}</div>
+				</button>
 			{/if}
 		</DropdownMenu>
 	</div>

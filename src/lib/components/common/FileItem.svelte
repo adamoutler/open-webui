@@ -2,13 +2,14 @@
 	import { createEventDispatcher, getContext } from 'svelte';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
 
-	import { formatFileSize, safeLinkUrl } from '$lib/utils';
+	import { formatFileSize, resourceLink, safeLinkUrl } from '$lib/utils';
 	import type { AppLayoutContext } from '$lib/types';
 	import { embed, settings, showEmbeds, showFileNavPath, showTabs, user } from '$lib/stores';
 
 	import FileItemModal from './FileItemModal.svelte';
 	import GarbageBin from '../icons/GarbageBin.svelte';
 	import Spinner from './Spinner.svelte';
+	import ExclamationCircle from '../icons/ExclamationCircle.svelte';
 	import Tooltip from './Tooltip.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
 
@@ -40,9 +41,12 @@
 	import DocumentPage from '../icons/DocumentPage.svelte';
 	import Database from '../icons/Database.svelte';
 	import PageEdit from '../icons/PageEdit.svelte';
+	import Canvas from '../icons/Canvas.svelte';
+	import Cube from '../icons/Cube.svelte';
 	import ChatBubble from '../icons/ChatBubble.svelte';
 	import Folder from '../icons/Folder.svelte';
 	let showModal = false;
+	$: failed = item?.status === 'error';
 
 	// Where there are no chat tabs to browse it in
 	const canOpenKnowledge = () =>
@@ -96,7 +100,7 @@
 	<button
 		class="flex w-full items-center {colorClassName} {small
 			? 'h-8 gap-1.5 rounded-xl px-2.5 text-[0.8125rem] leading-5'
-			: 'gap-1 rounded-2xl p-1.5'} text-left"
+			: 'gap-1 rounded-2xl p-1.5'} text-start"
 		type="button"
 		on:click={async () => {
 			const filesystemPath =
@@ -104,6 +108,10 @@
 
 			if (filesystemPath) {
 				showFileNavPath.set(filesystemPath);
+			} else if (['note', 'canvas', 'artifact'].includes(item?.type) && item.id) {
+				const href = resourceLink(item.type, item.id);
+				if (appLayout?.openPageTab) appLayout.openPageTab({ href, label: name, inSplit: true });
+				else window.open(href, '_blank');
 			} else if (item?.type === 'collection' && openInTab()) {
 				// Browsed beside the chat
 			} else if (canOpenKnowledge()) {
@@ -159,23 +167,35 @@
 			</div>
 		{:else}
 			<div class="shrink-0 text-base-500 dark:text-base-400">
-				{#if !loading}
+				{#if failed}
+					<ExclamationCircle className="size-3.5" />
+				{:else if !loading}
 					<Tooltip
 						content={type === 'collection'
 							? $i18n.t('Knowledge Base')
 							: type === 'note'
 								? $i18n.t('Note')
-								: type === 'chat'
-									? $i18n.t('Chat')
-									: type === 'file' || type === 'filesystem'
-										? $i18n.t('File')
-										: $i18n.t('Document')}
+								: type === 'canvas'
+									? $i18n.t('Canvas')
+									: type === 'artifact'
+										? $i18n.t('Artifact')
+										: type === 'chat'
+											? $i18n.t('Chat')
+											: type === 'folder'
+												? $i18n.t('Folder')
+												: type === 'file' || type === 'filesystem'
+													? $i18n.t('File')
+													: $i18n.t('Document')}
 						placement="top"
 					>
 						{#if type === 'collection'}
 							<Database className="size-3.5" />
 						{:else if type === 'note'}
 							<PageEdit className="size-3.5" />
+						{:else if type === 'canvas'}
+							<Canvas className="size-3.5" />
+						{:else if type === 'artifact'}
+							<Cube className="size-3.5" />
 						{:else if type === 'chat'}
 							<ChatBubble className="size-3.5" />
 						{:else if type === 'folder'}
@@ -205,6 +225,14 @@
 						{$i18n.t('File')}
 					{:else if type === 'note'}
 						{$i18n.t('Note')}
+					{:else if type === 'canvas'}
+						{$i18n.t('Canvas')}
+					{:else if type === 'artifact'}
+						{$i18n.t('Artifact')}
+					{:else if type === 'chat'}
+						{$i18n.t('Chat')}
+					{:else if type === 'folder'}
+						{$i18n.t('Folder')}
 					{:else if type === 'doc'}
 						{$i18n.t('Document')}
 					{:else if type === 'collection'}
@@ -219,14 +247,18 @@
 			</div>
 		{:else}
 			<Tooltip
-				content={decodeString(name)}
+				content={failed && item.error ? `${decodeString(name)}: ${item.error}` : decodeString(name)}
 				className="flex min-w-0 flex-1 overflow-hidden"
 				placement="top-start"
 			>
 				<div class="flex min-w-0 flex-1 items-center overflow-hidden">
 					<div class="flex min-w-0 flex-1 items-center justify-between dark:text-base-100">
-						<div class="min-w-0 flex-1 truncate pr-1 font-normal">{decodeString(name)}</div>
-						{#if size}
+						<div class="min-w-0 flex-1 truncate pe-1 font-normal">{decodeString(name)}</div>
+						{#if failed}
+							<div class="max-w-[35%] shrink-0 truncate text-[0.6875rem] text-base-500">
+								{$i18n.t('Failed')}
+							</div>
+						{:else if size}
 							<div class="max-w-[35%] shrink-0 truncate text-[0.6875rem] capitalize text-base-500">
 								{formatFileSize(size)}
 							</div>
@@ -234,6 +266,16 @@
 							<div class="max-w-[35%] shrink-0 truncate text-[0.6875rem] capitalize text-base-500">
 								{#if type === 'collection'}
 									{$i18n.t('Knowledge')}
+								{:else if type === 'note'}
+									{$i18n.t('Note')}
+								{:else if type === 'canvas'}
+									{$i18n.t('Canvas')}
+								{:else if type === 'artifact'}
+									{$i18n.t('Artifact')}
+								{:else if type === 'chat'}
+									{$i18n.t('Chat')}
+								{:else if type === 'folder'}
+									{$i18n.t('Folder')}
 								{:else}
 									{type}
 								{/if}
@@ -246,7 +288,7 @@
 	</button>
 
 	{#if dismissible}
-		<div class=" absolute -top-[3px] -right-[3px] flex">
+		<div class=" absolute -top-[3px] -end-[3px] flex">
 			<button
 				aria-label={$i18n.t('Remove File')}
 				class=" bg-base-0 text-base-1000 border border-base-50 rounded-full {($settings?.highContrastMode ??

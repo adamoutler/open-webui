@@ -86,19 +86,18 @@
 			class="relative flex h-10 w-8 items-center justify-center rounded-md border border-base-200 bg-base-0 dark:border-base-600 dark:bg-base-800"
 		>
 			<span
-				class="absolute right-0 top-0 h-2.5 w-2.5 rounded-bl border-b border-l border-base-200 bg-base-50 dark:border-base-600 dark:bg-base-700"
+				class="absolute end-0 top-0 h-2.5 w-2.5 rounded-es border-b border-s border-base-200 bg-base-50 dark:border-base-600 dark:bg-base-700"
 			></span>
 			<Icon
 				name={iconName}
-				size={20}
 				strokeWidth={1.2}
-				class={['image', 'svg-format', 'play', 'speaker'].includes(iconName)
+				class="size-5 {['image', 'svg-format', 'play', 'speaker'].includes(iconName)
 					? 'text-violet-500 dark:text-violet-300'
 					: ['pdf-logo', 'pptx-logo'].includes(iconName)
 						? 'text-rose-500 dark:text-rose-300'
 						: ['xlsx-logo', 'csv-logo'].includes(iconName)
 							? 'text-emerald-600 dark:text-emerald-400'
-							: 'text-slate-500 dark:text-slate-300'}
+							: 'text-slate-500 dark:text-slate-300'}"
 			/>
 		</span>
 	{/if}

@@ -1,10 +1,12 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { getContext, onMount } from 'svelte';
 	const i18n = getContext<any>('i18n');
 
 	import { verifyVideoConnection } from '$lib/apis/videos';
 
+	import { settings } from '$lib/stores';
 	import Modal from '$lib/components/common/Modal.svelte';
 	import Plus from '$lib/components/icons/Plus.svelte';
 	import Minus from '$lib/components/icons/Minus.svelte';
@@ -30,12 +32,15 @@
 
 	export let connection: any = null;
 
-	// Input keys of the usual nodes in a Wan, LTX-Video or HunyuanVideo workflow.
+	// Input keys of the usual nodes in a Wan, LTX-Video or HunyuanVideo workflow; video and audio are the
+	// Load Video and Load Audio nodes a reference-to-video workflow takes.
 	const VIDEO_WORKFLOW_NODES: WorkflowNode[] = [
 		{ type: 'prompt', key: 'text', node_ids: '' },
 		{ type: 'negative_prompt', key: 'text', node_ids: '' },
 		{ type: 'model', key: 'unet_name', node_ids: '' },
 		{ type: 'image', key: 'image', node_ids: '' },
+		{ type: 'video', key: 'file', node_ids: '' },
+		{ type: 'audio', key: 'audio', node_ids: '' },
 		{ type: 'width', key: 'width', node_ids: '' },
 		{ type: 'height', key: 'height', node_ids: '' },
 		{ type: 'length', key: 'length', node_ids: '' },
@@ -74,7 +79,7 @@
 	const inputClass =
 		'bg-transparent outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
 	const selectClass =
-		'bg-transparent pr-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
+		'bg-transparent pe-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
 
 	$: typeLabel = {
 		openai: $i18n.t('OpenAI compatible'),
@@ -194,11 +199,9 @@
 
 		if (!validate()) return;
 
-		const res = await verifyVideoConnection(localStorage.token, buildConnection()).catch(
-			(error) => {
-				toast.error(`${error}`);
-			}
-		);
+		const res = await verifyVideoConnection(getAccessToken(), buildConnection()).catch((error) => {
+			toast.error(`${error}`);
+		});
 
 		if (show && Array.isArray(res)) {
 			// LiteLLM labels its video models; suggest only those when it does.
@@ -328,7 +331,7 @@
 									on:change={() => {
 										availableModelIds = [];
 									}}
-									class="text-xs text-base-700 dark:text-base-300 bg-transparent pr-5 outline-hidden"
+									class="text-xs text-base-700 dark:text-base-300 bg-transparent pe-5 outline-hidden"
 								>
 									<option value="openai">{$i18n.t('OpenAI compatible')}</option>
 									<option value="comfyui">{$i18n.t('ComfyUI')}</option>
@@ -524,6 +527,7 @@
 								placeholder={$i18n.t('Add a model ID')}
 								list={availableModelIds.length ? 'video-model-id-suggestions' : undefined}
 								on:keydown={(event) => {
+									if (event.isComposing || event.keyCode === 229) return;
 									if (event.key === 'Enter') {
 										event.preventDefault();
 										addModelHandler();
@@ -542,6 +546,9 @@
 								<button
 									type="button"
 									aria-label={$i18n.t('Add')}
+									class={($settings?.highContrastMode ?? false)
+										? 'flex size-6 items-center justify-center'
+										: ''}
 									on:click={() => {
 										addModelHandler();
 									}}
@@ -562,7 +569,7 @@
 								bind:nodes
 								requiredTypes={['prompt']}
 								requiredNote={$i18n.t(
-									'*Prompt node ID(s) are required. Length is set in frames; the image node takes the starting frame.'
+									'*Prompt node ID(s) are required. Length is set in frames. Image, video and audio fill their Load nodes in order (starting frame or references); Load nodes a request leaves empty are removed.'
 								)}
 							/>
 						{/if}
@@ -571,6 +578,7 @@
 							<button
 								type="button"
 								class="flex items-center gap-1 text-xs text-base-500 dark:text-base-400 hover:text-base-700 dark:hover:text-base-200 transition mt-2"
+								aria-expanded={showAdvanced}
 								on:click={() => (showAdvanced = !showAdvanced)}
 							>
 								<svg
@@ -653,7 +661,7 @@
 										<select
 											id="video-connection-provider"
 											bind:value={provider}
-											class="text-xs text-base-700 dark:text-base-300 bg-transparent pr-5 outline-hidden"
+											class="text-xs text-base-700 dark:text-base-300 bg-transparent pe-5 outline-hidden"
 										>
 											<option value="">{$i18n.t('Default')}</option>
 											<option value="openrouter">{$i18n.t('OpenRouter')}</option>
@@ -761,7 +769,7 @@
 	</div>
 </Modal>
 
-<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants />
+<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants allowTeams={false} />
 
 <ConfirmDialog
 	bind:show={showDeleteConfirmDialog}

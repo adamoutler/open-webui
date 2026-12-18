@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext, onTabLeave } from '$lib/utils/page';
 	const { goto } = getPageContext();
 
@@ -426,14 +427,14 @@
 	};
 
 	const loadSuggestionTags = async () => {
-		const res: string[] = await (preset ? getModelTags : getBaseModelTags)(
-			localStorage.token
-		).catch(() => []);
+		const res: string[] = await (preset ? getModelTags : getBaseModelTags)(getAccessToken()).catch(
+			() => []
+		);
 		suggestionTags = res.map((tag) => ({ name: tag }));
 	};
 
 	const loadVoices = async () => {
-		const res = await getVoices(localStorage.token).catch(() => null);
+		const res = await getVoices(getAccessToken()).catch(() => null);
 		voices = res?.voices ?? [];
 	};
 
@@ -632,7 +633,7 @@
 			return;
 		}
 
-		if (name === '') {
+		if (name.trim() === '') {
 			toast.error($i18n.t('Model Name is required.'));
 			loading = false;
 
@@ -653,6 +654,13 @@
 			return;
 		}
 
+		if (knowledge.some((item) => item.status === 'error')) {
+			toast.error($i18n.t('Remove the files that failed to upload.'));
+			loading = false;
+
+			return;
+		}
+
 		info = structuredClone(modelInfo);
 
 		let saveAttempted = false;
@@ -663,7 +671,7 @@
 
 		try {
 			if (backgroundFile) {
-				const uploaded = await uploadFile(localStorage.token, backgroundFile, null, false, false);
+				const uploaded = await uploadFile(getAccessToken(), backgroundFile, null, false, false);
 				if (!uploaded?.id) throw new Error($i18n.t('Failed to upload background image.'));
 				uploadedId = uploaded.id;
 				info.meta.background_image_url = `/api/v1/files/${uploaded.id}/content`;
@@ -671,7 +679,7 @@
 			if (info.meta.profile_image_url?.startsWith('data:')) {
 				const blob = await (await fetch(info.meta.profile_image_url)).blob();
 				const uploaded = await uploadFile(
-					localStorage.token,
+					getAccessToken(),
 					new File([blob], `profile.${blob.type.split('/')[1]}`, { type: blob.type }),
 					null,
 					false,
@@ -680,7 +688,7 @@
 				info.meta.profile_image_url = `/api/v1/files/${uploaded.id}/content`;
 			}
 			if (avatarFile && info.meta.voice_avatar) {
-				const uploaded = await uploadFile(localStorage.token, avatarFile, null, false, false);
+				const uploaded = await uploadFile(getAccessToken(), avatarFile, null, false, false);
 				if (!uploaded?.id) throw new Error($i18n.t('Failed to upload avatar.'));
 				uploadedAvatarIds.push(uploaded.id);
 				info.meta.voice_avatar = { ...info.meta.voice_avatar, file_id: uploaded.id };
@@ -691,7 +699,7 @@
 				for (const id of new Set(avatarAssetIds(avatar))) {
 					if (!animationFiles[id]) continue;
 					const uploaded = await uploadFile(
-						localStorage.token,
+						getAccessToken(),
 						animationFiles[id],
 						null,
 						false,
@@ -726,7 +734,7 @@
 			// A lost response can follow a committed version. Keep its uploads until the outcome is known.
 			if (!saveAttempted) {
 				for (const fileId of [...uploadedAvatarIds, ...(uploadedId ? [uploadedId] : [])]) {
-					await deleteFileById(localStorage.token, fileId).catch(() => {});
+					await deleteFileById(getAccessToken(), fileId).catch(() => {});
 				}
 			}
 
@@ -836,7 +844,7 @@
 	const productionHandler = async (value: any) => {
 		await loadModel(value);
 		try {
-			models.set(await getModels(localStorage.token));
+			models.set(await getModels(getAccessToken()));
 		} catch (error) {
 			toast.error(`${error}`);
 		}
@@ -844,14 +852,14 @@
 
 	onMount(async () => {
 		languages = await getLanguages();
-		getTools(localStorage.token)
+		getTools(getAccessToken())
 			.catch(() => null)
 			.then((res) => tools.set(res ?? []));
-		getSkills(localStorage.token)
+		getSkills(getAccessToken())
 			.catch(() => null)
 			.then((res) => (skillsList = res ?? []));
 		if (!$functions) {
-			getFunctions(localStorage.token)
+			getFunctions(getAccessToken())
 				.then((res) => functions.set(res))
 				.catch(() => {});
 		}
@@ -863,24 +871,24 @@
 		}
 
 		if ($config?.features?.enable_image_generation && $imageModels === null) {
-			getImageModels(localStorage.token)
+			getImageModels(getAccessToken())
 				.catch(() => [])
 				.then((res) => imageModels.set(res));
 		}
 		if ($config?.features?.enable_video_generation && $videoModels === null) {
-			getVideoModels(localStorage.token)
+			getVideoModels(getAccessToken())
 				.catch(() => [])
 				.then((res) => videoModels.set(res));
 		}
 		if (hasMachine) {
-			getMachines(localStorage.token)
+			getMachines(getAccessToken())
 				.then((res) => (machines = res ?? []))
 				.catch(() => {});
 		}
 
 		// Fetch admin-configured default model metadata so the editor
 		// reflects the actual defaults rather than hardcoded values
-		const modelsConfig = await getModelsDefaults(localStorage.token).catch(() => null);
+		const modelsConfig = await getModelsDefaults(getAccessToken()).catch(() => null);
 		defaultMeta = modelsConfig?.DEFAULT_MODEL_METADATA ?? {};
 		defaultFunctionCalling = modelsConfig?.DEFAULT_FUNCTION_CALLING ?? null;
 
@@ -974,7 +982,7 @@
 				loading = true;
 				try {
 					const saved = await updateModelAccessGrants(
-						localStorage.token,
+						getAccessToken(),
 						model.id,
 						model.name,
 						grants
@@ -1022,7 +1030,7 @@
 					onProduction={productionHandler}
 				/>
 			{/if}
-			<div class="ms-auto flex shrink-0 items-center gap-1 pr-0.5">
+			<div class="ms-auto flex shrink-0 items-center gap-1 pe-0.5">
 				{#if edit && model?.id}<CommentsDropdown
 						bind:view={comments}
 						deepLink={!admin && !readOnly}
@@ -1222,7 +1230,7 @@
 												{/if}
 
 												<div
-													class="absolute bottom-0 right-0 z-10 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100"
+													class="absolute bottom-0 end-0 z-10 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100"
 												>
 													<div class="m-1">
 														<div
@@ -1291,7 +1299,7 @@
 												{/if}
 												{#if !readOnly}
 													<div
-														class="[@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/header:opacity-100 [@media(hover:hover)]:group-focus-within/header:opacity-100 absolute bottom-full right-3 mb-1 md:static md:mb-0 flex shrink-0 items-center gap-1 text-xs"
+														class="[@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/header:opacity-100 [@media(hover:hover)]:group-focus-within/header:opacity-100 absolute bottom-full end-3 mb-1 md:static md:mb-0 flex shrink-0 items-center gap-1 text-xs"
 													>
 														{#if loading}<Spinner />{/if}
 														<!-- Previous labels retained for i18n extraction: {$i18n.t('Background Image')} -->
@@ -1656,7 +1664,7 @@
 									</button>
 
 									{#if showAdvanced}
-										<fieldset disabled={readOnly} class="min-w-0 my-2 pl-3">
+										<fieldset disabled={readOnly} class="min-w-0 my-2 ps-3">
 											<AdvancedParams admin={true} custom={true} layout="grid" bind:params />
 										</fieldset>
 									{/if}
@@ -1786,11 +1794,14 @@
 										tools={$tools ?? []}
 										disabled={readOnly}
 									/>
-									<SkillsSelector
-										bind:selectedSkillIds={skillIds}
-										skills={skillsList}
-										disabled={readOnly}
-									/>
+									<!-- Lazy loading lists every skill to native models, so attached skills change nothing. -->
+									{#if !($config?.features?.enable_skill_lazy_loading && capabilities.builtin_tools && builtinTools.skills !== false && (params.function_calling ?? defaultFunctionCalling) !== 'legacy')}
+										<SkillsSelector
+											bind:selectedSkillIds={skillIds}
+											skills={skillsList}
+											disabled={readOnly}
+										/>
+									{/if}
 									{#if ($functions ?? []).some((func) => func.type === 'filter')}
 										<FiltersSelector
 											bind:selectedFilterIds={filterIds}
@@ -1815,15 +1826,16 @@
 										bind:builtinTools
 										disabled={readOnly}
 									/>
+									<!-- $i18n.t('Models this model can delegate to. Users must have access to them. Leave empty to use the current model.') -->
 									{#if $config?.features?.enable_subagents && capabilities.builtin_tools && builtinTools.subagents !== false && $visibleControls['model_editor.tools.subagents']}
 										<ModelSettingsSection
 											label={$i18n.t('settings.admin.models.builtinTools.subagents.label')}
 											description={$i18n.t(
-												'Models this model can delegate to. Users must have access to them. Leave empty to use the current model.'
+												'Models this model can delegate to. Users must have access to them. Leave empty to use the default subagent models.'
 											)}
 											summary={subagents.model_ids
 												.map((id) => $baseModels.find((model) => model.id === id)?.name || id)
-												.join(', ') || $i18n.t('Current Model')}
+												.join(', ') || $i18n.t('Default')}
 										>
 											<TypeaheadSelector
 												id="model-subagents"

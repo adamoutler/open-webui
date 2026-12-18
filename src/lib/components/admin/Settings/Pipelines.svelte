@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { config, models, settings } from '$lib/stores';
 	import { getContext, onMount, tick } from 'svelte';
@@ -22,7 +23,9 @@
 	import AdminSettingRow from './AdminSettingRow.svelte';
 	import AdminSettingSection from './AdminSettingSection.svelte';
 	import AdminSettingSaveButton from './AdminSettingSaveButton.svelte';
+	import { getChangedKeys } from '$lib/utils';
 	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
+	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 
 	const i18n: Writable<i18nType> = getContext('i18n');
 
@@ -41,8 +44,12 @@
 	let valves: any = null;
 	let valves_spec: any = null;
 	let selectedPipelineIdx = 0;
+	let showDeleteConfirm = false;
 
 	let savedConfig: Record<string, any> | null = null;
+
+	export let dirty = false;
+	$: dirty = getChangedKeys(savedConfig, valves).length > 0;
 	$: settingLabels = Object.fromEntries(
 		Object.entries(valves_spec?.properties ?? {}).map(([property, spec]: [string, any]) => [
 			property,
@@ -73,7 +80,7 @@
 			}
 
 			const res = await updatePipelineValves(
-				localStorage.token,
+				getAccessToken(),
 				pipeline.id,
 				valves,
 				selectedPipelinesUrlIdx
@@ -84,7 +91,7 @@
 			if (res) {
 				toast.success($i18n.t('Valves updated successfully'));
 				setPipelines();
-				models.set(await getModels(localStorage.token));
+				models.set(await getModels(getAccessToken()));
 				saveHandler();
 			}
 		} else {
@@ -102,15 +109,11 @@
 		savedConfig = null;
 
 		valves_spec = await getPipelineValvesSpec(
-			localStorage.token,
+			getAccessToken(),
 			pipelines[idx].id,
 			selectedPipelinesUrlIdx
 		);
-		valves = await getPipelineValves(
-			localStorage.token,
-			pipelines[idx].id,
-			selectedPipelinesUrlIdx
-		);
+		valves = await getPipelineValves(getAccessToken(), pipelines[idx].id, selectedPipelinesUrlIdx);
 
 		for (const property in valves_spec.properties) {
 			if (valves_spec.properties[property]?.type === 'array') {
@@ -129,7 +132,7 @@
 
 		if ((PIPELINES_LIST ?? []).length > 0) {
 			console.debug(selectedPipelinesUrlIdx);
-			const loadedPipelines = await getPipelines(localStorage.token, selectedPipelinesUrlIdx);
+			const loadedPipelines = await getPipelines(getAccessToken(), selectedPipelinesUrlIdx);
 			pipelines = loadedPipelines;
 
 			if (loadedPipelines.length > 0) {
@@ -144,7 +147,7 @@
 	const addPipelineHandler = async () => {
 		downloading = true;
 		const res = await downloadPipeline(
-			localStorage.token,
+			getAccessToken(),
 			pipelineDownloadUrl,
 			selectedPipelinesUrlIdx
 		).catch((error) => {
@@ -155,7 +158,7 @@
 		if (res) {
 			toast.success($i18n.t('Pipeline downloaded successfully'));
 			setPipelines();
-			models.set(await getModels(localStorage.token));
+			models.set(await getModels(getAccessToken()));
 		}
 
 		downloading = false;
@@ -169,7 +172,7 @@
 
 			console.log(file);
 
-			const res = await uploadPipeline(localStorage.token, file, selectedPipelinesUrlIdx).catch(
+			const res = await uploadPipeline(getAccessToken(), file, selectedPipelinesUrlIdx).catch(
 				(error) => {
 					console.error(error);
 					toast.error($i18n.t('Something went wrong :/'));
@@ -180,7 +183,7 @@
 			if (res) {
 				toast.success($i18n.t('Pipeline downloaded successfully'));
 				setPipelines();
-				models.set(await getModels(localStorage.token));
+				models.set(await getModels(getAccessToken()));
 			}
 		} else {
 			toast.error($i18n.t('No file selected'));
@@ -204,24 +207,22 @@
 			return;
 		}
 
-		const res = await deletePipeline(
-			localStorage.token,
-			pipeline.id,
-			selectedPipelinesUrlIdx
-		).catch((error) => {
-			toast.error(`${error}`);
-			return null;
-		});
+		const res = await deletePipeline(getAccessToken(), pipeline.id, selectedPipelinesUrlIdx).catch(
+			(error) => {
+				toast.error(`${error}`);
+				return null;
+			}
+		);
 
 		if (res) {
 			toast.success($i18n.t('Pipeline deleted successfully'));
 			setPipelines();
-			models.set(await getModels(localStorage.token));
+			models.set(await getModels(getAccessToken()));
 		}
 	};
 
 	onMount(async () => {
-		PIPELINES_LIST = await getPipelinesList(localStorage.token);
+		PIPELINES_LIST = await getPipelinesList(getAccessToken());
 		console.log(PIPELINES_LIST);
 
 		const pipelinesList = PIPELINES_LIST ?? [];
@@ -239,11 +240,7 @@
 		updateHandler();
 	}}
 >
-	<h2 class="text-sm font-medium text-base-900 dark:text-base-0 mb-4">
-		{$i18n.t('settings.admin.pipelines.title')}
-	</h2>
-
-	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pr-1.5">
+	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pe-1.5">
 		{#if PIPELINES_LIST !== null}
 			{#if PIPELINES_LIST.length > 0}
 				<input
@@ -291,7 +288,7 @@
 					>
 						<div class="flex gap-2">
 							<button
-								class="h-7 flex-1 rounded-lg border border-dashed border-base-100/50 bg-transparent px-2 text-left text-xs text-base-500 transition-colors hover:bg-base-1000/5 hover:text-base-900 dark:border-base-0/[0.04] dark:text-base-500 dark:hover:bg-base-0/5 dark:hover:text-base-0"
+								class="h-7 flex-1 rounded-lg border border-dashed border-base-100/50 bg-transparent px-2 text-start text-xs text-base-500 transition-colors hover:bg-base-1000/5 hover:text-base-900 dark:border-base-0/[0.04] dark:text-base-500 dark:hover:bg-base-0/5 dark:hover:text-base-0"
 								type="button"
 								on:click={() => {
 									document.getElementById('pipelines-upload-input')?.click();
@@ -376,7 +373,7 @@
 									<button
 										class={actionButtonClass}
 										on:click={() => {
-											deletePipelineHandler();
+											showDeleteConfirm = true;
 										}}
 										type="button"
 									>
@@ -423,7 +420,7 @@
 													{:else if (valves_spec.properties[property]?.type ?? null) === 'boolean'}
 														<AdminSettingRow
 															label={valves[property] ? $i18n.t('Enabled') : $i18n.t('Disabled')}
-															labelClassName="text-base-400 dark:text-base-600"
+															labelClassName="text-base-500 dark:text-base-400"
 															let:labelId
 														>
 															<Switch bind:state={valves[property]} ariaLabelledbyId={labelId} />
@@ -481,8 +478,15 @@
 	</div>
 
 	{#if PIPELINES_LIST !== null && PIPELINES_LIST.length > 0}
-		<div class="flex justify-end pt-6 text-sm font-normal">
+		<div class="flex justify-end pt-3 text-sm font-normal">
 			<AdminSettingSaveButton settings={valves} {savedConfig} labels={settingLabels} />
 		</div>
 	{/if}
 </form>
+
+<ConfirmDialog
+	bind:show={showDeleteConfirm}
+	title={$i18n.t('Delete {{name}}?', { name: pipelines?.[selectedPipelineIdx]?.name ?? '' })}
+	confirmLabel={$i18n.t('Delete')}
+	on:confirm={deletePipelineHandler}
+/>

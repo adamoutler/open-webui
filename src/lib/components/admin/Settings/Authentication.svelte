@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken, clearAccessToken } from '$lib/stores/session';
 	import { getBackendConfig } from '$lib/apis';
 	import {
 		getAdminConfig,
@@ -22,6 +23,7 @@
 	import AdminSettingRow from './AdminSettingRow.svelte';
 	import AdminSettingSection from './AdminSettingSection.svelte';
 	import AdminSettingSaveButton from './AdminSettingSaveButton.svelte';
+	import { getChangedKeys } from '$lib/utils';
 	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
 
 	const i18n: any = getContext('i18n');
@@ -54,6 +56,9 @@
 	$: oauthEditable = oauthConfig?.ENABLE_OAUTH_PERSISTENT_CONFIG ?? true;
 
 	let savedConfig: Record<string, any> | null = null;
+
+	export let dirty = false;
+	$: dirty = getChangedKeys(savedConfig, settings).length > 0;
 	$: settings = { ...adminConfig, ENABLE_LDAP, ...LDAP_SERVER, ...oauthConfig };
 	$: settingLabels = {
 		DEFAULT_USER_ROLE: $i18n.t('settings.admin.authentication.defaultUserRole.label'),
@@ -65,7 +70,9 @@
 			'settings.admin.authentication.apiKeyEndpointRestrictions.label'
 		),
 		API_KEYS_ALLOWED_ENDPOINTS: $i18n.t('settings.admin.authentication.allowedEndpoints.label'),
-		JWT_EXPIRES_IN: $i18n.t('settings.admin.authentication.jwtExpiration.label'),
+		ENABLE_REAUTHENTICATION: $i18n.t('Require reauthentication'),
+		REAUTHENTICATION_MAX_AGE: $i18n.t('Reauthentication window'),
+		BROWSER_SESSION_MAX_AGE: $i18n.t('settings.admin.authentication.browserSessionMaxAge.label'),
 		ENABLE_MFA: $i18n.t('Require an authenticator for all users'),
 		MFA_ALLOW_OAUTH_BYPASS: $i18n.t('Allow OAuth sign-in without an authenticator'),
 		MFA_ALLOW_TRUSTED_HEADER_BYPASS: $i18n.t(
@@ -137,7 +144,7 @@
 		'w-full rounded-lg border border-base-100/50 bg-base-50/40 px-2 py-1.5 text-xs text-base-700 outline-hidden transition-colors placeholder:text-base-300 focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:placeholder:text-base-700 dark:focus:border-blue-500';
 
 	const updateLdapServerHandler = async () => {
-		await updateLdapConfig(localStorage.token, ENABLE_LDAP);
+		await updateLdapConfig(getAccessToken(), ENABLE_LDAP);
 		savedConfig = { ...savedConfig, ENABLE_LDAP };
 		if (!ENABLE_LDAP) return true;
 
@@ -148,7 +155,7 @@
 			LDAP_SERVER.attribute_for_groups = 'memberOf';
 		}
 
-		const res = await updateLdapServer(localStorage.token, LDAP_SERVER).catch((error) => {
+		const res = await updateLdapServer(getAccessToken(), LDAP_SERVER).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -161,7 +168,7 @@
 
 	const updateOAuthHandler = async () => {
 		if (!oauthConfig || !oauthEditable) return true;
-		const res = await updateOAuthConfig(localStorage.token, oauthConfig).catch((error) => {
+		const res = await updateOAuthConfig(getAccessToken(), oauthConfig).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -174,12 +181,13 @@
 
 	const updateAdminHandler = async () => {
 		if (!adminConfig) return true;
-		const res = await updateAdminConfig(localStorage.token, adminConfig).catch((error) => {
+		const res = await updateAdminConfig(getAccessToken(), adminConfig).catch((error) => {
+			if (error?.name === 'AbortError') return null;
 			toast.error(`${error}`);
 			return null;
 		});
 		if (res?.sessions_revoked) {
-			localStorage.removeItem('token');
+			clearAccessToken();
 			window.location.href = '/auth?state=logout&form=signin';
 			return false;
 		}
@@ -206,22 +214,22 @@
 	onMount(async () => {
 		await Promise.all([
 			(async () => {
-				adminConfig = await getAdminConfig(localStorage.token);
+				adminConfig = await getAdminConfig(getAccessToken());
 			})(),
 			(async () => {
-				groups = await getGroups(localStorage.token);
+				groups = await getGroups(getAccessToken());
 			})(),
 			(async () => {
 				// Merge into the defaults so any key the backend omits (e.g. an
 				// older backend without the group settings) keeps its default.
-				LDAP_SERVER = { ...LDAP_SERVER, ...(await getLdapServer(localStorage.token)) };
+				LDAP_SERVER = { ...LDAP_SERVER, ...(await getLdapServer(getAccessToken())) };
 			})(),
 			(async () => {
-				oauthConfig = await getOAuthConfig(localStorage.token).catch(() => null);
+				oauthConfig = await getOAuthConfig(getAccessToken()).catch(() => null);
 			})()
 		]);
 
-		const ldapConfig = await getLdapConfig(localStorage.token);
+		const ldapConfig = await getLdapConfig(getAccessToken());
 		ENABLE_LDAP = ldapConfig.ENABLE_LDAP;
 
 		await tick();
@@ -230,11 +238,7 @@
 </script>
 
 <form class="flex h-full flex-col justify-between text-sm" on:submit|preventDefault={submitHandler}>
-	<h2 class="text-sm font-medium text-base-900 dark:text-base-0 mb-4">
-		{$i18n.t('settings.admin.authentication.title')}
-	</h2>
-
-	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pr-1.5">
+	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pe-1.5">
 		{#if adminConfig !== null}
 			<AdminSettingSection
 				title={$i18n.t('settings.admin.authentication.sections.userAccess.title')}
@@ -325,7 +329,7 @@
 								bind:value={adminConfig.API_KEYS_ALLOWED_ENDPOINTS}
 							/>
 							<a
-								href="https://docs.openwebui.com/reference/api-endpoints"
+								href="https://docs.openwebui.com/reference/api"
 								target="_blank"
 								class="mt-1 block text-[0.6875rem] text-base-400 underline hover:text-base-700 dark:text-base-600 dark:hover:text-base-300"
 							>
@@ -336,28 +340,54 @@
 				{/if}
 
 				<AdminSettingField
-					label={$i18n.t('settings.admin.authentication.jwtExpiration.label')}
-					description={$i18n.t('settings.admin.authentication.jwtExpiration.description')}
-					forId="jwt-expiration"
+					label={$i18n.t('settings.admin.authentication.browserSessionMaxAge.label')}
+					description={$i18n.t('settings.admin.authentication.browserSessionMaxAge.description')}
+					forId="browser-session-max-age"
 				>
 					<input
-						id="jwt-expiration"
+						id="browser-session-max-age"
 						class={inputClass}
 						type="text"
-						placeholder={`e.g.) "30m","1h", "10d". `}
-						bind:value={adminConfig.JWT_EXPIRES_IN}
+						placeholder="4w"
+						bind:value={adminConfig.BROWSER_SESSION_MAX_AGE}
 					/>
-
-					{#if adminConfig.JWT_EXPIRES_IN === '-1'}
-						<a
-							href="https://docs.openwebui.com/reference/env-configuration#jwt_expires_in"
-							target="_blank"
-							class="mt-1 block rounded-lg bg-yellow-500/10 px-2 py-1.5 text-[0.6875rem] text-yellow-700 underline dark:text-yellow-200"
-						>
-							{$i18n.t('No expiration can pose security risks.')}
-						</a>
-					{/if}
 				</AdminSettingField>
+
+				<AdminSettingRow
+					label={$i18n.t('Require reauthentication')}
+					description={$i18n.t(
+						'Ask users to confirm their identity before sensitive actions such as creating API keys or signing in on a new device.'
+					)}
+					let:labelId
+				>
+					<Switch
+						bind:state={adminConfig.ENABLE_REAUTHENTICATION}
+						ariaLabelledbyId={labelId}
+						on:change={({ detail: enabled }) => {
+							if (!enabled && savedConfig) {
+								adminConfig.REAUTHENTICATION_MAX_AGE = savedConfig.REAUTHENTICATION_MAX_AGE;
+							}
+						}}
+					/>
+				</AdminSettingRow>
+
+				{#if adminConfig.ENABLE_REAUTHENTICATION}
+					<AdminSettingField
+						label={$i18n.t('Reauthentication window')}
+						description={$i18n.t(
+							'How long a verified sign-in counts for sensitive actions. Enter a duration such as 5m or 1h.'
+						)}
+						forId="reauthentication-max-age"
+					>
+						<input
+							id="reauthentication-max-age"
+							class={inputClass}
+							type="text"
+							placeholder="5m"
+							bind:value={adminConfig.REAUTHENTICATION_MAX_AGE}
+						/>
+					</AdminSettingField>
+				{/if}
 			</AdminSettingSection>
 
 			<AdminSettingSection title={$i18n.t('Multi-factor authentication')}>
@@ -368,7 +398,7 @@
 						ariaLabel={$i18n.t('Require an authenticator for all users')}
 					/>
 				</AdminSettingRow>
-				<p class="-mt-1 text-[0.6875rem] leading-4 text-base-400 dark:text-base-600">
+				<p class="-mt-0.5 text-[0.6875rem] leading-4 text-base-500 dark:text-base-400">
 					{$i18n.t('Changes sign out all devices. Users enroll on their next sign-in.')}
 				</p>
 				{#if adminConfig.ENABLE_MFA}
@@ -462,7 +492,7 @@
 			</AdminSettingRow>
 
 			{#if ENABLE_LDAP}
-				<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+				<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 					<AdminSettingField
 						label={$i18n.t('settings.admin.authentication.label.label')}
 						description={$i18n.t('settings.admin.authentication.label.description')}
@@ -478,7 +508,7 @@
 					</AdminSettingField>
 				</div>
 
-				<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+				<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 					<AdminSettingField
 						label={$i18n.t('settings.admin.authentication.host.label')}
 						description={$i18n.t('settings.admin.authentication.host.description')}
@@ -496,7 +526,7 @@
 					<AdminSettingField
 						label={$i18n.t('settings.admin.authentication.port.label')}
 						description={$i18n.t('settings.admin.authentication.port.description')}
-						forId="ldap-port"
+						forId="port"
 					>
 						<Tooltip
 							placement="top-start"
@@ -504,7 +534,7 @@
 							className="w-full"
 						>
 							<input
-								id="ldap-port"
+								id="port"
 								class={inputClass}
 								type="number"
 								placeholder={$i18n.t('Enter server port')}
@@ -514,7 +544,7 @@
 					</AdminSettingField>
 				</div>
 
-				<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+				<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 					<AdminSettingField
 						label={$i18n.t('settings.admin.authentication.applicationDn.label')}
 						description={$i18n.t('settings.admin.authentication.applicationDn.description')}
@@ -546,7 +576,7 @@
 					</AdminSettingField>
 				</div>
 
-				<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+				<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 					<AdminSettingField
 						label={$i18n.t('settings.admin.authentication.attributeForMail.label')}
 						description={$i18n.t('settings.admin.authentication.attributeForMail.description')}
@@ -627,7 +657,7 @@
 					<input
 						id="ldap-search-filters"
 						class={inputClass}
-						placeholder={$i18n.t('Example: (&(objectClass=inetOrgPerson)(uid=%s))')}
+						placeholder={$i18n.t('Example: (objectClass=inetOrgPerson)')}
 						bind:value={LDAP_SERVER.search_filters}
 					/>
 					<a
@@ -739,7 +769,7 @@
 				{/if}
 
 				<fieldset
-					class="flex min-w-0 flex-col gap-2.5 disabled:cursor-not-allowed disabled:opacity-75"
+					class="flex min-w-0 flex-col gap-2 disabled:cursor-not-allowed disabled:opacity-75"
 					disabled={!oauthEditable}
 				>
 					<AdminSettingRow
@@ -756,7 +786,7 @@
 								'Restart all Open WebUI instances to apply changes to the provider connection settings.'
 							)}
 						</p>
-						<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+						<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 							<AdminSettingField
 								label={$i18n.t('settings.admin.authentication.providerName.label')}
 								description={$i18n.t('settings.admin.authentication.providerName.description')}
@@ -784,7 +814,7 @@
 							</AdminSettingField>
 						</div>
 
-						<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+						<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 							<AdminSettingField
 								label={$i18n.t('settings.admin.authentication.clientId.label')}
 								description={$i18n.t('settings.admin.authentication.clientId.description')}
@@ -811,7 +841,7 @@
 							</AdminSettingField>
 						</div>
 
-						<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+						<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 							<AdminSettingField
 								label={$i18n.t('settings.admin.authentication.redirectUri.label')}
 								description={$i18n.t('settings.admin.authentication.redirectUri.description')}
@@ -839,7 +869,7 @@
 							</AdminSettingField>
 						</div>
 
-						<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+						<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 							<AdminSettingField
 								label={$i18n.t('settings.admin.authentication.emailClaim.label')}
 								description={$i18n.t('settings.admin.authentication.emailClaim.description')}
@@ -867,7 +897,7 @@
 							</AdminSettingField>
 						</div>
 
-						<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+						<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 							<AdminSettingField
 								label={$i18n.t('settings.admin.authentication.pictureClaim.label')}
 								description={$i18n.t('settings.admin.authentication.pictureClaim.description')}
@@ -952,7 +982,7 @@
 						</AdminSettingRow>
 
 						{#if oauthConfig.ENABLE_OAUTH_ROLE_MANAGEMENT}
-							<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+							<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 								<AdminSettingField
 									label={$i18n.t('settings.admin.authentication.rolesClaim.label')}
 									description={$i18n.t('settings.admin.authentication.rolesClaim.description')}
@@ -1024,7 +1054,7 @@
 								/>
 							</AdminSettingRow>
 
-							<div class="grid grid-cols-1 gap-x-3 gap-y-2.5 sm:grid-cols-2">
+							<div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
 								<AdminSettingField
 									label={$i18n.t('settings.admin.authentication.groupClaim.label')}
 									description={$i18n.t('settings.admin.authentication.groupClaim.description')}
@@ -1091,7 +1121,7 @@
 		{/if}
 	</div>
 
-	<div class="flex justify-end pt-6 text-sm font-normal">
+	<div class="flex justify-end pt-3 text-sm font-normal">
 		<AdminSettingSaveButton {settings} {savedConfig} labels={settingLabels} {sensitiveKeys} />
 	</div>
 </form>

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import type { WorkBook } from 'xlsx';
 	import ExcelPreview from './ExcelPreview.svelte';
 
@@ -58,6 +59,8 @@
 	let pptxSlides: string[] = [];
 	let pptxCurrentSlide = 0;
 	let pptxError = false;
+
+	let fileContent = '';
 
 	let panzoomRef: PanzoomContainer;
 	const resetImageView = () => {
@@ -186,7 +189,7 @@
 		if (item?.type === 'collection') {
 			loading = true;
 
-			const knowledge = await getKnowledgeById(localStorage.token, item.id).catch((e) => {
+			const knowledge = await getKnowledgeById(getAccessToken(), item.id).catch((e) => {
 				console.error('Error fetching knowledge base:', e);
 				return null;
 			});
@@ -199,7 +202,7 @@
 		} else if (item?.type === 'file') {
 			loading = true;
 
-			const file = await getFileById(localStorage.token, item.id).catch((e) => {
+			const file = await getFileById(getAccessToken(), item.id).catch((e) => {
 				console.error('Error fetching file:', e);
 				return null;
 			});
@@ -217,6 +220,11 @@
 			}
 			if (isPptx) {
 				await loadPptxContent();
+			}
+			if ((isMarkdown || isCode) && !item?.file?.data?.content) {
+				fileContent = await getFileContentById(item.id)
+					.then((data) => new TextDecoder().decode(data))
+					.catch(() => '');
 			}
 
 			loading = false;
@@ -373,7 +381,7 @@
 
 				{#if isImage}
 					<div class="relative w-full max-h-[70vh] overflow-hidden">
-						<div class="absolute top-2 right-2 z-10">
+						<div class="absolute top-2 end-2 z-10">
 							<Tooltip content={$i18n.t('Reset view')}>
 								<button
 									aria-label={$i18n.t('Reset view')}
@@ -396,7 +404,7 @@
 					</div>
 				{:else if selectedTab === ''}
 					{#if item?.file?.data}
-						{@const rawContent = (item?.file?.data?.content ?? '').trim() || 'No content'}
+						{@const rawContent = (item?.file?.data?.content ?? '').trim() || $i18n.t('No content')}
 						{@const isTruncated =
 							($settings?.renderMarkdownInPreviews ?? true) &&
 							rawContent.length > CONTENT_PREVIEW_LIMIT &&
@@ -426,7 +434,7 @@
 							</div>
 						{/if}
 					{:else if item?.content}
-						{@const rawContent = (item?.content ?? '').trim() || 'No content'}
+						{@const rawContent = (item?.content ?? '').trim() || $i18n.t('No content')}
 						{@const isTruncated =
 							($settings?.renderMarkdownInPreviews ?? true) &&
 							rawContent.length > CONTENT_PREVIEW_LIMIT &&
@@ -484,7 +492,7 @@
 					{:else if isCode}
 						<div class="max-h-[60vh] overflow-scroll scrollbar-hidden text-sm relative">
 							<CodeBlock
-								code={item.file.data.content}
+								code={item.file.data.content || fileContent}
 								lang={item.name.split('.').pop()}
 								token={null}
 								edit={false}
@@ -494,7 +502,10 @@
 						</div>
 					{:else if isMarkdown}
 						<div class="max-h-[60vh] overflow-scroll scrollbar-hidden">
-							<MarkdownDocument content={item.file.data.content} id="markdown-viewer" />
+							<MarkdownDocument
+								content={item.file.data.content || fileContent}
+								id="markdown-viewer"
+							/>
 						</div>
 					{:else if isDocx}
 						{#if docxError}
@@ -522,7 +533,7 @@
 						{/if}
 					{:else}
 						<div class="max-h-96 overflow-scroll scrollbar-hidden text-xs whitespace-pre-wrap">
-							{(item?.file?.data?.content ?? '').trim() || 'No content'}
+							{(item?.file?.data?.content ?? '').trim() || $i18n.t('No content')}
 						</div>
 					{/if}
 				{/if}

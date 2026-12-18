@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, onDestroy, tick } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { v4 as uuidv4 } from 'uuid';
@@ -11,10 +12,12 @@
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import SensitiveInput from '$lib/components/common/SensitiveInput.svelte';
-	import AccessControl from '$lib/components/workspace/common/AccessControl.svelte';
+	import AccessControlModal from '$lib/components/workspace/common/AccessControlModal.svelte';
+	import AccessButton from '$lib/components/common/AccessButton.svelte';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import ExperimentalBadge from '$lib/components/common/ExperimentalBadge.svelte';
 	import { getMachineConnections, verifyMachineConnection } from '$lib/apis/configs';
+	import { settings } from '$lib/stores';
 	import {
 		configureMachine,
 		createSSHKeypair,
@@ -43,6 +46,8 @@
 	export let onDelete: () => void = () => {};
 	// Offer the Local type (experimental): Open WebUI runs Open Terminal on its own server.
 	export let allowLocal = true;
+	/** Type to start on when adding; Local applies only once it is known to be available. */
+	export let initialTarget: 'url' | 'local' = 'url';
 	let initialized = false;
 	let url = '';
 	let key = '';
@@ -52,6 +57,8 @@
 	let forwardCookies = false;
 	let chatUploads = 'filesystem';
 	let workingDirectoryContext = true;
+	let contentExtraction = false;
+	let openWebUIAccess = false;
 	let userShellTools = 'auto';
 	let path = '/openapi.json';
 	let serverType: string | null = null;
@@ -59,8 +66,8 @@
 	let busy = false;
 	let error = '';
 	let showDelete = false;
+	let showAccess = false;
 	// SSH: an ssh://user@host URL installs Open Terminal on that machine instead of connecting to one.
-	const SSH_STEPS = ['connect', 'detect', 'install', 'configure', 'start', 'health', 'ready'];
 	// SSH only: what `open-terminal install-deps` adds to the machine, typed as names separated by
 	// spaces. These are the names it knows itself; any other name is an apt package.
 	const INSTALL_DEPS = ['desktop', 'browser'];
@@ -92,12 +99,10 @@
 	const input =
 		'w-full min-w-0 bg-transparent py-0.5 text-sm text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-100 dark:placeholder:text-base-700';
 	const select =
-		'min-w-0 bg-transparent pr-5 text-sm text-base-900 outline-hidden dark:text-base-100';
+		'min-w-0 bg-transparent pe-5 text-sm text-base-900 outline-hidden dark:text-base-100';
 	// Quiet text actions, matching the Delete and Back links.
 	const action =
 		'text-xs text-base-500 transition hover:text-base-800 hover:underline disabled:opacity-50 disabled:no-underline dark:text-base-400 dark:hover:text-base-200';
-	const button =
-		'flex h-7 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition hover:bg-base-100 dark:hover:bg-base-850 disabled:opacity-50';
 	// Machines Open WebUI installed Open Terminal on: over SSH, or on this computer.
 	$: managed = (connection?.ssh ?? connection?.local ?? null) as ManagedMachineInfo | null;
 	$: sshMachine = (connection?.ssh ?? null) as SSHMachineInfo | null;
@@ -111,14 +116,23 @@
 		deps: installNames.filter((name) => INSTALL_DEPS.includes(name)),
 		packages: installNames.filter((name) => !INSTALL_DEPS.includes(name))
 	};
-	$: installSteps = installNames.length
-		? SSH_STEPS.flatMap((step) => (step === 'install' ? [step, 'packages'] : [step]))
-		: SSH_STEPS;
 	$: showLocalOption = allowLocal && !connection && localDefaults !== null && !localDefaults.added;
+	// A new machine starts named after its host (or My Machine), until the name is edited.
+	let nameEdited = false;
+	$: if (show && !connection && !nameEdited)
+		name = (!installingLocal && hostOf(url)) || $i18n.t('My Machine');
+	const hostOf = (value: string) => {
+		try {
+			return new URL(value.trim()).hostname;
+		} catch {
+			return '';
+		}
+	};
 	$: if (show && !initialized) {
 		url = connection?.url ?? '';
 		key = connection?.key ?? '';
 		name = connection?.name ?? '';
+		nameEdited = false;
 		id = connection?.id ?? '';
 		auth_type = connection?.auth_type ?? 'bearer';
 		forwardCookies = connection?.forward_cookies ?? false;
@@ -137,11 +151,16 @@
 		target = 'url';
 		localDefaults = null;
 		if (allowLocal && !connection) {
-			getLocalMachineDefaults(localStorage.token)
-				.then((defaults) => (localDefaults = defaults))
+			getLocalMachineDefaults(getAccessToken())
+				.then((defaults) => {
+					localDefaults = defaults;
+					if (initialTarget === 'local' && !defaults.added) target = 'local';
+				})
 				.catch(() => {});
 		}
 		workingDirectoryContext = connection?.config?.working_directory_context ?? true;
+		contentExtraction = connection?.config?.content_extraction ?? false;
+		openWebUIAccess = connection?.config?.open_webui_access ?? false;
 		userShellTools = connection?.config?.user_shell_tools ?? 'auto';
 		error = '';
 		signIn = 'password';
@@ -221,6 +240,8 @@
 			...(connection?.config ?? {}),
 			chat_uploads: chatUploads,
 			working_directory_context: workingDirectoryContext,
+			content_extraction: contentExtraction,
+			open_webui_access: openWebUIAccess,
 			user_shell_tools: userShellTools
 		};
 		delete result.contexts;
@@ -231,14 +252,13 @@
 		busy = true;
 		error = '';
 		try {
-			const type = (await verifyMachineConnection(localStorage.token, { url, key, auth_type }))
-				.type;
+			const type = (await verifyMachineConnection(getAccessToken(), { url, key, auth_type })).type;
 			if (!type) throw new Error('Failed to connect to the machine');
 			serverType = type;
 			if (announce) toast.success($i18n.t('Server connection verified'));
 			return true;
 		} catch (e) {
-			error = e instanceof Error ? e.message : String(e);
+			toast.error(e instanceof Error ? e.message : String(e));
 			return false;
 		} finally {
 			busy = false;
@@ -253,7 +273,7 @@
 				managed &&
 				(startDir.trim() !== (managed.start_dir ?? '') || flags.trim() !== (managed.flags ?? ''))
 			) {
-				await configureMachine(localStorage.token, connection.id, {
+				await configureMachine(getAccessToken(), connection.id, {
 					start_dir: startDir.trim(),
 					flags: flags.trim()
 				});
@@ -275,7 +295,7 @@
 			await onSubmit(result);
 			show = false;
 		} catch (e) {
-			error = e instanceof Error ? e.message : String(e);
+			toast.error(e instanceof Error ? e.message : String(e));
 		} finally {
 			busy = false;
 		}
@@ -302,7 +322,7 @@
 	const checkHost = () =>
 		run(async () => {
 			if (!sshTarget) throw new Error($i18n.t('Use ssh://user@host or ssh://user@host:port'));
-			hostKey = await probeSSHMachine(localStorage.token, sshTarget);
+			hostKey = await probeSSHMachine(getAccessToken(), sshTarget);
 			sshPhase = 'fingerprint';
 		});
 	// 2. Log in once with the password or private key to add Open WebUI's key, then install.
@@ -310,13 +330,13 @@
 	const authorize = () =>
 		run(async () => {
 			if (!sshTarget || !hostKey) return;
-			keypair ??= await createSSHKeypair(localStorage.token);
+			keypair ??= await createSSHKeypair(getAccessToken());
 			if (signIn === 'manual') {
 				sshPhase = 'authorize';
 				return;
 			}
 			try {
-				await installSSHKey(localStorage.token, {
+				await installSSHKey(getAccessToken(), {
 					...sshTarget,
 					host_key: hostKey.host_key,
 					id: keypair.id,
@@ -341,7 +361,7 @@
 		if (!sshTarget || !hostKey || !keypair) return;
 		const machine = keypair;
 		await install(machine.id, 'ssh', () =>
-			installSSHMachine(localStorage.token, {
+			installSSHMachine(getAccessToken(), {
 				...sshTarget!,
 				host_key: hostKey!.host_key,
 				id: machine.id,
@@ -357,7 +377,7 @@
 	async function startLocalInstall() {
 		const machineId = `m_${uuidv4().replace(/-/g, '').slice(0, 8)}`;
 		await install(machineId, 'local', () =>
-			installLocalMachine(localStorage.token, {
+			installLocalMachine(getAccessToken(), {
 				id: machineId,
 				name: name.trim(),
 				version: openTerminalVersion.trim() || 'latest',
@@ -413,7 +433,7 @@
 	// Existing machines Open WebUI installed (SSH or this computer)
 	// Show what the machine has now: its version, packages, and any warning.
 	async function refreshManaged() {
-		const res = await getMachineConnections(localStorage.token).catch(() => null);
+		const res = await getMachineConnections(getAccessToken()).catch(() => null);
 		const updated = res?.MACHINE_CONNECTIONS?.find((c: any) => c.id === connection.id);
 		if (updated?.ssh) connection = { ...connection, ssh: updated.ssh };
 		if (updated?.local) connection = { ...connection, local: updated.local };
@@ -431,7 +451,7 @@
 				await refreshManaged();
 			});
 			try {
-				await upgradeMachine(localStorage.token, connection.id, {
+				await upgradeMachine(getAccessToken(), connection.id, {
 					version: openTerminalVersion.trim() || 'latest',
 					...(sshMachine ? installForm : {})
 				});
@@ -453,7 +473,7 @@
 				if (ok) await refreshManaged();
 			});
 			try {
-				await installMachinePackages(localStorage.token, connection.id, installForm);
+				await installMachinePackages(getAccessToken(), connection.id, installForm);
 			} catch (e) {
 				stopListening?.();
 				installingPackages = false;
@@ -462,12 +482,12 @@
 		});
 	const restart = () =>
 		run(async () => {
-			await restartMachine(localStorage.token, connection.id);
+			await restartMachine(getAccessToken(), connection.id);
 			toast.success($i18n.t('Machine restarted'));
 		});
 	const toggleLogs = () =>
 		run(async () => {
-			logs = logs === null ? (await getMachineLogs(localStorage.token, connection.id)).logs : null;
+			logs = logs === null ? (await getMachineLogs(getAccessToken(), connection.id)).logs : null;
 			await tick();
 			if (logsElement) logsElement.scrollTop = logsElement.scrollHeight; // show the newest lines
 		});
@@ -475,7 +495,7 @@
 		run(async () => {
 			if (managed) {
 				try {
-					await removeMachine(localStorage.token, connection.id, force);
+					await removeMachine(getAccessToken(), connection.id, force);
 				} catch (e) {
 					if (force) throw e;
 					showForceDelete = true;
@@ -492,12 +512,15 @@
 		<h2 class="text-sm font-medium">
 			{edit ? $i18n.t('Edit Machine') : $i18n.t('Add Machine')}
 		</h2>
-		<button
-			type="button"
-			class="shrink-0 self-center"
-			on:click={() => (show = false)}
-			aria-label={$i18n.t('Close')}><XMark className="size-4" /></button
-		>
+		<div class="flex items-center gap-2">
+			<AccessButton on:click={() => (showAccess = true)} />
+			<button
+				type="button"
+				class="shrink-0 self-center"
+				on:click={() => (show = false)}
+				aria-label={$i18n.t('Close')}><XMark className="size-4" /></button
+			>
+		</div>
 	</div>
 	<form
 		class="space-y-2 px-4 pb-4 text-base-900 dark:text-base-100"
@@ -536,14 +559,18 @@
 					id="terminal-name"
 					class={input}
 					bind:value={name}
-					placeholder={installingLocal ? $i18n.t('Local') : $i18n.t('My Machine')}
+					on:input={() => (nameEdited = true)}
+					placeholder={$i18n.t('My Machine')}
 					required={!installingLocal}
 				/>
 			</div>
 			{#if !installing && !managed}
 				<div class="min-w-0 flex-1">
 					<label for="terminal-id" class="mb-0.5 block text-xs text-base-500">
-						{$i18n.t('ID')} <span class="opacity-50">({$i18n.t('optional')})</span>
+						{$i18n.t('ID')}
+						<span class={($settings?.highContrastMode ?? false) ? '' : 'opacity-50'}
+							>({$i18n.t('optional')})</span
+						>
 					</label>
 					<input
 						id="terminal-id"
@@ -734,6 +761,9 @@
 				{#if logs !== null}
 					<pre
 						bind:this={logsElement}
+						tabindex="0"
+						role="region"
+						aria-label={$i18n.t('Logs')}
 						class="mt-2 max-h-48 overflow-auto whitespace-pre rounded-lg bg-base-50 p-2 font-mono text-[0.6875rem] leading-relaxed text-base-600 dark:bg-base-850 dark:text-base-400">{logs ||
 							$i18n.t('No logs yet.')}</pre>
 				{/if}
@@ -767,71 +797,17 @@
 				</div>
 			</div>
 		{/if}
-		{#if (installing && sshPhase === 'form') || managed}
-			<div class="flex items-center gap-2 text-xs">
-				<Tooltip
-					className="shrink-0"
-					placement="top-start"
-					content={managed
-						? $i18n.t('Added to "open-terminal run". Saving a change restarts Open Terminal.')
-						: $i18n.t('Added to "open-terminal run".')}
-				>
-					<label
-						for="open-terminal-flags"
-						class="cursor-help text-base-500 underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
-						>{$i18n.t('Flags')}</label
-					>
-				</Tooltip>
-				<input
-					id="open-terminal-flags"
-					class="w-full min-w-0 bg-transparent py-0.5 font-mono text-xs text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-100 dark:placeholder:text-base-700"
-					bind:value={flags}
-					placeholder="--desktop-mode host"
-					autocomplete="off"
-					autocapitalize="off"
-					spellcheck="false"
-				/>
-			</div>
+		{#if installing || managed}
 			{#if installingSSH || sshMachine}
-				<div class="flex items-center gap-2 text-xs">
-					<Tooltip
-						className="shrink-0"
-						placement="top-start"
-						content={$i18n.t(
-							'Installed with apt, using sudo without a password. "desktop" and "browser" add a desktop and Chrome; any other name is an apt package.'
-						)}
-					>
-						<label
-							for="machine-packages"
-							class="cursor-help text-base-500 underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
-							>{$i18n.t('Packages')}</label
-						>
-					</Tooltip>
-					<input
-						id="machine-packages"
-						class="w-full min-w-0 bg-transparent py-0.5 font-mono text-xs text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-100 dark:placeholder:text-base-700"
-						bind:value={toInstall}
-						placeholder="desktop browser ffmpeg"
-						pattern="\s*([a-z0-9][a-z0-9+.\-]*\s*)*"
-						autocomplete="off"
-						spellcheck="false"
-					/>
-					{#if managed}
-						<button
-							type="button"
-							class="{action} shrink-0"
-							disabled={busy || running || !installNames.length}
-							on:click={installPackages}>{$i18n.t('Install')}</button
-						>
-					{/if}
-				</div>
 				{#if installingPackages}
 					<div class="flex items-center gap-1.5 text-xs text-base-500" aria-live="polite">
 						<Spinner className="size-3" />{$i18n.t('Installing packages')}
 					</div>
 				{:else if packagesResult || managed?.warning}
 					<pre
-						role={packagesResult?.failed ? 'alert' : undefined}
+						tabindex="0"
+						role={packagesResult?.failed ? 'alert' : 'region'}
+						aria-label={$i18n.t('Output')}
 						class="max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-xs {packagesResult &&
 						!packagesResult.failed
 							? 'text-base-500'
@@ -839,50 +815,6 @@
 							managed?.warning}</pre>
 				{/if}
 			{/if}
-			<div class="flex items-center gap-2 text-xs">
-				<Tooltip
-					className="shrink-0"
-					placement="top-start"
-					content={managed
-						? $i18n.t('Leave empty for the latest release. Upgrade installs this version.')
-						: $i18n.t('Leave empty for the latest release.')}
-				>
-					<label
-						for="open-terminal-version"
-						class="cursor-help text-base-500 underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
-						>{$i18n.t('Version')}</label
-					>
-				</Tooltip>
-				<input
-					id="open-terminal-version"
-					class="w-full min-w-0 bg-transparent py-0.5 font-mono text-xs text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-100 dark:placeholder:text-base-700"
-					bind:value={openTerminalVersion}
-					placeholder="latest"
-					pattern="latest|\d+\.\d+\.\d+"
-					autocomplete="off"
-				/>
-			</div>
-			<div>
-				<div class="mb-0.5 flex text-xs text-base-500">
-					<Tooltip placement="top-start" content={$i18n.t('Where terminal sessions start.')}>
-						<label
-							for="machine-start-dir"
-							class="cursor-help underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
-							>{$i18n.t('Start directory')}</label
-						>
-					</Tooltip>
-				</div>
-				<input
-					id="machine-start-dir"
-					class={input}
-					bind:value={startDir}
-					placeholder={installingLocal || localMachine
-						? (localDefaults?.start_dir ?? $i18n.t('Project folder'))
-						: $i18n.t('Home folder')}
-					autocomplete="off"
-					spellcheck="false"
-				/>
-			</div>
 			{#if installingLocal || localMachine}
 				<p class="text-xs text-base-500">
 					{$i18n.t(
@@ -892,40 +824,25 @@
 			{/if}
 		{/if}
 		{#if !installingPackages && (sshPhase === 'installing' || running || steps.length)}
-			<ol class="space-y-1 text-xs" aria-live="polite">
-				{#each installSteps as step}
-					{@const index = steps.indexOf(step)}
-					{@const current = running && index === steps.length - 1}
-					<li
-						class="flex items-center gap-1.5 {index < 0
-							? 'text-base-400 dark:text-base-600'
-							: 'text-base-700 dark:text-base-300'}"
-					>
-						<span class="flex size-3.5 items-center justify-center">
-							{#if current}<Spinner className="size-3" />{:else if index >= 0}<Check
-									className="size-3"
-									strokeWidth="2.5"
-								/>{/if}
-						</span>
-						{stepLabel(step)}
-					</li>
-				{/each}
-			</ol>
+			{@const step = steps[steps.length - 1]}
+			<div
+				class="flex items-center gap-1.5 text-xs text-base-700 dark:text-base-300"
+				aria-live="polite"
+			>
+				<span class="flex size-3.5 items-center justify-center">
+					{#if running || !step}<Spinner className="size-3" />{:else}<Check
+							className="size-3"
+							strokeWidth="2.5"
+						/>{/if}
+				</span>
+				{step ? stepLabel(step) : $i18n.t('Installing')}
+			</div>
 		{/if}
 		{#if serverType === 'orchestrator'}
 			<p class="text-xs text-base-500">
 				{$i18n.t('Create and configure machines from the machine selector.')}
 			</p>
 		{/if}
-		<div>
-			<label for="terminal-chat-uploads" class="mb-0.5 block text-xs text-base-500"
-				>{$i18n.t('Chat Uploads')}</label
-			>
-			<select id="terminal-chat-uploads" class="{select} w-full" bind:value={chatUploads}>
-				<option value="default">{$i18n.t('Default')}</option>
-				<option value="filesystem">{$i18n.t('Filesystem')}</option>
-			</select>
-		</div>
 		<Collapsible
 			title={$i18n.t('Advanced')}
 			buttonClassName="flex w-full py-1 text-xs text-base-500 transition hover:text-base-700 dark:text-base-400 dark:hover:text-base-200"
@@ -933,6 +850,132 @@
 			chevronStrokeWidth="2"
 		>
 			<div slot="content" class="mt-2 space-y-3">
+				{#if (installing && sshPhase === 'form') || managed}
+					<div class="flex items-center gap-2 text-xs">
+						<Tooltip
+							className="shrink-0"
+							placement="top-start"
+							content={managed
+								? $i18n.t('Added to "open-terminal run". Saving a change restarts Open Terminal.')
+								: $i18n.t('Added to "open-terminal run".')}
+						>
+							<label
+								for="open-terminal-flags"
+								class="cursor-help text-base-500 underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
+								>{$i18n.t('Flags')}</label
+							>
+						</Tooltip>
+						<input
+							id="open-terminal-flags"
+							class="w-full min-w-0 bg-transparent py-0.5 font-mono text-xs text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-100 dark:placeholder:text-base-700"
+							bind:value={flags}
+							placeholder="--desktop-mode host"
+							autocomplete="off"
+							autocapitalize="off"
+							spellcheck="false"
+						/>
+					</div>
+					{#if installingSSH || sshMachine}
+						<div class="flex items-center gap-2 text-xs">
+							<Tooltip
+								className="shrink-0"
+								placement="top-start"
+								content={$i18n.t(
+									'Installed with apt, using sudo without a password. "desktop" and "browser" add a desktop and Chrome; any other name is an apt package.'
+								)}
+							>
+								<label
+									for="machine-packages"
+									class="cursor-help text-base-500 underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
+									>{$i18n.t('Packages')}</label
+								>
+							</Tooltip>
+							<input
+								id="machine-packages"
+								class="w-full min-w-0 bg-transparent py-0.5 font-mono text-xs text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-100 dark:placeholder:text-base-700"
+								bind:value={toInstall}
+								placeholder="desktop browser ffmpeg"
+								pattern="\s*([a-z0-9][a-z0-9+.\-]*\s*)*"
+								autocomplete="off"
+								spellcheck="false"
+							/>
+							{#if managed}
+								<button
+									type="button"
+									class="{action} shrink-0"
+									disabled={busy || running || !installNames.length}
+									on:click={installPackages}>{$i18n.t('Install')}</button
+								>
+							{/if}
+						</div>
+					{/if}
+					<div class="flex items-center gap-2 text-xs">
+						<Tooltip
+							className="shrink-0"
+							placement="top-start"
+							content={managed
+								? $i18n.t('Leave empty for the latest release. Upgrade installs this version.')
+								: $i18n.t('Leave empty for the latest release.')}
+						>
+							<label
+								for="open-terminal-version"
+								class="cursor-help text-base-500 underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
+								>{$i18n.t('Version')}</label
+							>
+						</Tooltip>
+						<input
+							id="open-terminal-version"
+							class="w-full min-w-0 bg-transparent py-0.5 font-mono text-xs text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-100 dark:placeholder:text-base-700"
+							bind:value={openTerminalVersion}
+							placeholder="latest"
+							pattern="latest|\d+\.\d+\.\d+"
+							autocomplete="off"
+						/>
+					</div>
+					<div>
+						<div class="mb-0.5 flex text-xs text-base-500">
+							<Tooltip placement="top-start" content={$i18n.t('Where terminal sessions start.')}>
+								<label
+									for="machine-start-dir"
+									class="cursor-help underline decoration-dotted decoration-base-400/70 underline-offset-4 dark:decoration-base-500"
+									>{$i18n.t('Start directory')}</label
+								>
+							</Tooltip>
+						</div>
+						<input
+							id="machine-start-dir"
+							class={input}
+							bind:value={startDir}
+							placeholder={installingLocal || localMachine
+								? (localDefaults?.start_dir ?? $i18n.t('Project folder'))
+								: $i18n.t('Home folder')}
+							autocomplete="off"
+							spellcheck="false"
+						/>
+					</div>
+				{/if}
+				<div class="flex items-center justify-between gap-3">
+					<div>
+						<label for="terminal-chat-uploads" class="text-xs font-medium"
+							>{$i18n.t('Chat Uploads')}</label
+						>
+						<p class="text-xs text-base-500">
+							{#if chatUploads === 'filesystem'}
+								{$i18n.t("Files attached in chat are saved to the machine's working folder.")}
+							{:else}
+								{$i18n.t('Files attached in chat are stored in Open WebUI.')}
+							{/if}
+						</p>
+					</div>
+					<select
+						id="terminal-chat-uploads"
+						class="{select} max-w-[45%] shrink-0 text-xs"
+						bind:value={chatUploads}
+					>
+						<option value="default">{$i18n.t('Default')}</option>
+						<option value="filesystem">{$i18n.t('Filesystem')}</option>
+					</select>
+				</div>
 				<div class="flex items-center justify-between gap-3">
 					<div>
 						<label for="working-directory-context" class="text-xs font-medium"
@@ -948,6 +991,44 @@
 						bind:state={workingDirectoryContext}
 					/>
 				</div>
+				<div class="flex items-center justify-between gap-3">
+					<div>
+						<label for="open-webui-access" class="text-xs font-medium"
+							>{$i18n.t('Open WebUI Access')}</label
+						>
+						<p class="text-xs text-base-500">
+							{#if openWebUIAccess}
+								{$i18n.t('Commands and coding agents on the machine can use Open WebUI as you.')}
+							{:else}
+								{$i18n.t('Commands and coding agents on the machine cannot reach Open WebUI.')}
+							{/if}
+						</p>
+					</div>
+					<Switch
+						id="open-webui-access"
+						ariaLabel={$i18n.t('Open WebUI Access')}
+						bind:state={openWebUIAccess}
+					/>
+				</div>
+				{#if openWebUIAccess}
+					<div class="flex items-center justify-between gap-3">
+						<div>
+							<label for="content-extraction" class="text-xs font-medium"
+								>{$i18n.t('Content Extraction')}</label
+							>
+							<p class="text-xs text-base-500">
+								{$i18n.t(
+									'Read documents with the Content Extraction Engine from Documents settings.'
+								)}
+							</p>
+						</div>
+						<Switch
+							id="content-extraction"
+							ariaLabel={$i18n.t('Content Extraction')}
+							bind:state={contentExtraction}
+						/>
+					</div>
+				{/if}
 				<div class="flex items-center justify-between gap-3">
 					<div>
 						<label for="user-shell-tools" class="text-xs font-medium"
@@ -1005,16 +1086,6 @@
 				{/if}
 			</div>
 		</Collapsible>
-		<Collapsible
-			title={$i18n.t('Access')}
-			buttonClassName="flex w-full py-1 text-xs text-base-500 transition hover:text-base-700 dark:text-base-400 dark:hover:text-base-200"
-			chevronClassName="size-3.5"
-			chevronStrokeWidth="2"
-		>
-			<div slot="content" class="mt-2">
-				<AccessControl bind:accessGrants accessRoles={['read', 'write']} onChange={() => {}} />
-			</div>
-		</Collapsible>
 		<div class="flex items-center justify-between pt-3">
 			<div>
 				{#if edit}
@@ -1034,7 +1105,7 @@
 				{/if}
 			</div>
 			<button
-				class="{button} bg-base-900 text-base-0 hover:bg-base-1000 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
+				class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0 disabled:cursor-not-allowed"
 				disabled={busy || (!url && !installingLocal) || sshPhase === 'installing'}
 			>
 				{#if !installing}
@@ -1048,11 +1119,17 @@
 				{:else}
 					{$i18n.t('Install')}
 				{/if}
-				{#if busy || sshPhase === 'installing'}<Spinner className="size-3" />{/if}
+				{#if busy}<Spinner className="size-3" />{/if}
 			</button>
 		</div>
 	</form>
 </Modal>
+<AccessControlModal
+	bind:show={showAccess}
+	bind:accessGrants
+	allowTeams={false}
+	accessRoles={['read', 'write']}
+/>
 <ConfirmDialog
 	bind:show={showDelete}
 	message={managed

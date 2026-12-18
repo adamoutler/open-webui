@@ -2,11 +2,15 @@
 	import ModelSettingsLabel from './ModelSettingsLabel.svelte';
 	import { resolveLocalizedResource } from '$lib/utils/localizedContent';
 	import { createEventDispatcher, getContext, tick } from 'svelte';
+	import { get } from 'svelte/store';
+	import { mobile } from '$lib/stores';
 	import Dropdown from '$lib/components/common/Dropdown.svelte';
 	import Search from '$lib/components/icons/Search.svelte';
 	import ChevronRight from '$lib/components/icons/ChevronRight.svelte';
 	import TTSVoiceInput from './TTSVoiceInput.svelte';
 	import ModelSettingToggle from './ModelSettingToggle.svelte';
+	import { pageTabKey } from '$lib/components/chat/Tabs/tabs';
+	import type { AppLayoutContext } from '$lib/types';
 
 	type Item = {
 		id: string;
@@ -35,6 +39,7 @@
 	export let variant: 'inline' | 'dropdown' = 'inline';
 
 	const i18n: any = getContext('i18n');
+	const appLayout = getContext<AppLayoutContext | undefined>('appLayout');
 
 	const dispatch = createEventDispatcher<{
 		select: Item;
@@ -80,7 +85,9 @@
 		.map((item) => resolveLocalizedResource(item, $i18n.language))
 		.join(', ');
 	$: if (variant === 'dropdown' && show) {
-		tick().then(() => inputElement?.focus());
+		tick().then(() => {
+			if (!get(mobile)) inputElement?.focus();
+		});
 	}
 
 	const selectItem = (item: Item) => {
@@ -89,7 +96,7 @@
 		if (selectedIds === null) {
 			show = false;
 			value = '';
-		} else {
+		} else if (!$mobile) {
 			inputElement?.focus();
 		}
 	};
@@ -100,7 +107,7 @@
 			'enableall',
 			matchedItems.filter((item) => !item.is_global)
 		);
-		inputElement?.focus();
+		if (!$mobile) inputElement?.focus();
 	};
 </script>
 
@@ -122,7 +129,7 @@
 			aria-expanded={show}
 			aria-label={label ? undefined : triggerLabel || placeholder}
 			class={label
-				? 'grid w-full grid-cols-[7rem_minmax(0,1fr)_auto] items-center gap-2 rounded-md px-1 py-1.5 text-left text-xs font-normal disabled:cursor-default sm:grid-cols-[8rem_minmax(0,1fr)_auto]'
+				? 'grid w-full grid-cols-[7rem_minmax(0,1fr)_auto] items-center gap-2 rounded-md px-1 py-1.5 text-start text-xs font-normal disabled:cursor-default sm:grid-cols-[8rem_minmax(0,1fr)_auto]'
 				: 'flex min-w-0 items-center bg-transparent text-xs text-base-500 hover:text-base-700 dark:text-base-400 dark:hover:text-base-300'}
 		>
 			{#if label}
@@ -146,6 +153,15 @@
 			<div
 				class="flex w-96 max-w-[calc(100vw-2rem)] flex-col rounded-xl border border-base-200 bg-base-0 p-1 text-base-900 shadow-lg dark:border-base-800 dark:bg-base-850 dark:text-base-100"
 			>
+				<div class="sr-only" aria-live="polite" aria-atomic="true">
+					{#if query}
+						{matchedItems.length === 0
+							? emptyLabel || placeholder
+							: matchedItems.length === 1
+								? $i18n.t('1 item')
+								: $i18n.t('{{count}} items', { count: matchedItems.length })}
+					{/if}
+				</div>
 				<div class="flex items-center gap-2 px-2 py-1">
 					<Search className="size-3.5 text-base-500" />
 					<input
@@ -164,7 +180,7 @@
 					{#if selectedIds !== null && matchedItems.some((item) => !item.is_global)}
 						<button
 							type="button"
-							class="min-h-7 w-full rounded-xl px-2 py-1 text-left text-xs text-base-500 hover:bg-base-50 dark:text-base-400 dark:hover:bg-base-800"
+							class="min-h-7 w-full rounded-xl px-2 py-1 text-start text-xs text-base-500 hover:bg-base-50 dark:text-base-400 dark:hover:bg-base-800"
 							on:click={enableItems}
 						>
 							<span class="truncate"
@@ -191,9 +207,10 @@
 							)}
 							<button
 								type="button"
-								class="flex min-h-7 w-full items-center justify-between gap-2 rounded-xl px-2 py-1 text-left text-xs hover:bg-base-50 dark:hover:bg-base-800 selected-command-option-button"
+								class="flex min-h-7 w-full items-center justify-between gap-2 rounded-xl px-2 py-1 text-start text-xs hover:bg-base-50 dark:hover:bg-base-800 selected-command-option-button"
 								disabled={disabled || item.is_global}
-								aria-pressed={item.is_global || (selectedIds?.includes(item.id) ?? false)}
+								role="menuitemcheckbox"
+								aria-checked={item.is_global || (selectedIds?.includes(item.id) ?? false)}
 								on:click={() => {
 									selectItem(item);
 								}}
@@ -233,7 +250,7 @@
 								{/if}
 							</button>
 							{#if defaultIds !== null && item.meta?.toggle && (item.is_global || selectedIds?.includes(item.id))}
-								<div class="pb-1 pl-5 pr-1">
+								<div class="pb-1 ps-5 pe-1">
 									<ModelSettingToggle
 										label={$i18n.t('Start enabled in new chats')}
 										checked={defaultIds.includes(item.id)}
@@ -260,11 +277,26 @@
 							on:click={() => dispatch('clear')}
 							class="hover:text-base-900 dark:hover:text-base-100">{$i18n.t('Clear')}</button
 						>{/if}
-					<div class="ml-auto flex items-center gap-3">
+					<div class="ms-auto flex items-center gap-3">
 						{#if workspaceHref}<a
 								href={workspaceHref}
 								target="_blank"
 								rel="noreferrer"
+								on:click={(event) => {
+									if (
+										!appLayout?.openPageTab ||
+										!pageTabKey(new URL(workspaceHref, location.origin)) ||
+										event.button !== 0 ||
+										event.metaKey ||
+										event.ctrlKey ||
+										event.shiftKey ||
+										event.altKey
+									)
+										return;
+									event.preventDefault();
+									dropdown.close();
+									appLayout.openPageTab({ href: workspaceHref, label: '' });
+								}}
 								class="hover:text-base-900 dark:hover:text-base-100">{$i18n.t('Manage')}</a
 							>{/if}
 						<button

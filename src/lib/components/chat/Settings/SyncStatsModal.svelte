@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { Confetti } from 'svelte-confetti';
 	import { toast } from 'svelte-sonner';
 	import { getContext, onMount, onDestroy, tick } from 'svelte';
@@ -28,7 +29,7 @@
 		const chatId = event.data?.data?.id ?? event.data?.id;
 		if (event.data?.type === 'verify:chat' && chatId) {
 			try {
-				const res = await exportSingleChatStats(localStorage.token, chatId);
+				const res = await exportSingleChatStats(getAccessToken(), chatId);
 				if (res && window.opener) {
 					window.opener.postMessage(
 						{
@@ -150,7 +151,7 @@
 
 		try {
 			// Get version info
-			const versionRes = await getVersion(localStorage.token).catch((err) => {
+			const versionRes = await getVersion(getAccessToken()).catch((err) => {
 				console.error('Failed to get version:', err);
 				return null;
 			});
@@ -170,7 +171,7 @@
 					searchParams.updated_at = eventData.lastSyncedChatUpdatedAt;
 				}
 
-				const res = await exportChatStats(localStorage.token, page, searchParams).catch((err) => {
+				const res = await exportChatStats(getAccessToken(), page, searchParams).catch((err) => {
 					throw new Error(err?.detail || err?.message || 'Failed to export chat stats');
 				});
 
@@ -220,7 +221,7 @@
 
 		try {
 			// Get total count first (no filters for download - get all)
-			const initialRes = await exportChatStats(localStorage.token, 1, {}).catch(() => null);
+			const initialRes = await exportChatStats(getAccessToken(), 1, {}).catch(() => null);
 
 			if (initialRes?.total) {
 				total = initialRes.total;
@@ -230,14 +231,14 @@
 			await tick();
 
 			// Get version for filename
-			const versionRes = await getVersion(localStorage.token).catch(() => null);
+			const versionRes = await getVersion(getAccessToken()).catch(() => null);
 			const version = versionRes?.version ?? '0.0.0';
 			const filename = `open-webui-stats-${version}-${Date.now()}.json`;
 
 			// Start streaming download
 			const searchParams = eventData?.searchParams ?? {};
 			const [res, controller] = await downloadChatStats(
-				localStorage.token,
+				getAccessToken(),
 				searchParams.updated_at
 			).catch((err) => {
 				throw new Error(
@@ -400,10 +401,10 @@
 				</div>
 
 				<div class="mt-3 text-xs text-base-500">
-					<div class="mb-1 font-normal text-base-600 dark:text-base-400">
+					<div class="mb-1 font-normal text-base-800 dark:text-base-200">
 						{$i18n.t('What is shared:')}
 					</div>
-					<ul class="list-disc list-inside space-y-0.5 ml-1 mb-2">
+					<ul class="list-disc list-inside space-y-0.5 ms-1 mb-2">
 						<!-- LICENSE covers this Open WebUI wordmark.
 						Do not alter, remove, obscure, or replace it except as LICENSE permits:
 						https://docs.openwebui.com/license. -->
@@ -414,10 +415,10 @@
 						<li>{$i18n.t('User ratings (thumbs up/down)')}</li>
 					</ul>
 
-					<div class="mb-1 font-normal text-base-600 dark:text-base-400">
+					<div class="mb-1 font-normal text-base-800 dark:text-base-200">
 						{$i18n.t('What is NOT shared:')}
 					</div>
-					<ul class="list-disc list-inside space-y-0.5 ml-1">
+					<ul class="list-disc list-inside space-y-0.5 ms-1">
 						<li>{$i18n.t('Your message text or inputs')}</li>
 						<li>{$i18n.t('Model responses or outputs')}</li>
 						<li>{$i18n.t('Uploaded files or images')}</li>
@@ -476,7 +477,7 @@
 				{/if}
 
 				<div class="mt-4 flex items-center justify-between gap-2">
-					<div class="text-xs text-base-400 text-center mr-auto">
+					<div class="text-xs text-base-400 text-center me-auto">
 						<button
 							class="hover:underline px-2"
 							type="button"

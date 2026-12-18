@@ -2,21 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import time
 import weakref
 from datetime import timedelta
+from typing import Any
+from urllib.parse import quote, urlencode, urlsplit
 from uuid import uuid4
 
+import aiohttp
 from fastapi import Request
 from fastapi.security import HTTPAuthorizationCredentials
-from open_webui.utils.machines import machine_id_of
+from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, REDIS_KEY_PREFIX
+from open_webui.utils.headers import normalize_bearer_token
+from open_webui.utils.machines import get_machine_client, get_machine_url, machine_headers, machine_id_of
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import ChatForm, Chats
 from open_webui.models.config import Config
 from open_webui.models.auths import Auths
 from open_webui.models.users import UserModel, Users
-from open_webui.tasks import create_task, has_active_tasks, list_task_ids_by_item_id
-from open_webui.utils.auth import VERIFIED_USER_ROLES, create_token
+from open_webui.runs import create_run, has_active_runs, list_run_ids_by_item_id
+from open_webui.utils.auth import create_token, is_verified_user
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import (
@@ -31,7 +37,7 @@ from open_webui.utils.tool_calling import strip_tool_approval_prompt
 from open_webui.utils.tool_search import strip_deferred_tools_manifest
 from starlette.datastructures import Headers
 
-DEFAULT_SUBAGENT_SYSTEM_PROMPT = """You are a sub-agent working on a specific task assigned by the lead agent.
+DEFAULT_SUBAGENT_SYSTEM_PROMPT = """You are a subagent working on a specific task assigned by the lead agent.
 
 You have full access to the workspace — you can read, write, edit files, and run commands.
 Focus exclusively on your assigned task. Do NOT work on anything outside your scope.
@@ -42,22 +48,23 @@ When done, end with a clear summary:
 - Any issues or open questions
 """
 
-MUTATING_MEMORY_TOOLS = {
-    'add_memory',
-    'delete_memory',
-    'replace_memory_content',
-    'update_memory',
-}
+MUTATING_MEMORY_TOOLS = {'update_memory'}
+
+log = logging.getLogger(__name__)
 
 _background_active: set[str] = set()
 _background_lock = asyncio.Lock()
 _foreground_semaphore: asyncio.Semaphore | None = None
 _parent_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
+REDIS_PROCESSES_KEY = f'{REDIS_KEY_PREFIX}:processes'
+# Commands that outlasted their call, by chat, without Redis.
+_processes: dict[str, dict[str, dict]] = {}
+
 
 async def get_subagent_models(request: Request, user: UserModel, model: dict) -> list[dict]:
     subagents = (model.get('info', {}).get('meta') or {}).get('subagents') or {}
-    model_ids = subagents.get('model_ids') or []
+    model_ids = subagents.get('model_ids') or await Config.get('subagents.model_ids') or []
     if not model_ids:
         return []
     candidates = [model for model_id, model in request.app.state.MODELS.items() if model_id in model_ids]
@@ -71,23 +78,56 @@ async def get_subagent_models(request: Request, user: UserModel, model: dict) ->
     ]
 
 
+async def build_internal_request(app: Any, path: str, *, source: Request | None = None) -> Request:
+    """Build an internal ASGI Request carrying the browser origin from source or webui.url."""
+    scheme, server, root_path, headers = 'http', ('127.0.0.1', 80), '', Headers({}).raw
+    origins = [str(source.base_url)] if source is not None and source.headers.get('host') else []
+    origins.append(None)
+    for origin in origins:
+        if origin is None:
+            origin = await Config.get('webui.url')
+        if not origin:
+            continue
+        try:
+            parsed = urlsplit(origin.strip())
+            port = parsed.port
+            if parsed.scheme in ('http', 'https') and parsed.hostname:
+                default_port = 443 if parsed.scheme == 'https' else 80
+                port = default_port if port is None else port
+                host = f'[{parsed.hostname}]' if ':' in parsed.hostname else parsed.hostname
+                parsed_headers = Headers({'host': f'{host}:{port}' if port != default_port else host}).raw
+                scheme, server, root_path, headers = (
+                    parsed.scheme,
+                    (parsed.hostname, port),
+                    parsed.path.rstrip('/'),
+                    parsed_headers,
+                )
+                break
+        except ValueError:
+            pass
+
+    return Request(
+        {
+            'type': 'http',
+            'asgi': {'version': '3.0', 'spec_version': '2.0'},
+            'method': 'POST',
+            'path': f'{root_path}{path}',
+            'root_path': root_path,
+            'query_string': b'',
+            'headers': headers,
+            'client': ('', 0),
+            'server': server,
+            'scheme': scheme,
+            'app': app,
+        }
+    )
+
+
 async def _build_request(source: Request, user_id: str, *, internal: bool) -> Request:
-    scope = {
-        'type': 'http',
-        'asgi': {'version': '3.0', 'spec_version': '2.0'},
-        'method': 'POST',
-        'path': '/api/v1/subagents/internal',
-        'query_string': b'',
-        'headers': Headers({}).raw,
-        'client': ('', 0),
-        'server': ('127.0.0.1', 80),
-        'scheme': 'http',
-        'app': source.app,
-    }
-    request = Request(scope)
+    request = await build_internal_request(source.app, '/api/v1/subagents/internal', source=source)
     auth = await Auths.get_auth_by_id(user_id)
-    if auth is None or not auth.active:
-        raise ValueError('Subagent owner is no longer active')
+    if auth is None:
+        raise ValueError('Subagent owner no longer exists')
     token = create_token(
         data={'id': user_id, 'typ': 'subagent', 'session_stamp': auth.session_stamp},
         expires_delta=timedelta(hours=1),
@@ -118,7 +158,7 @@ async def queue_user_message(
             # Checked under the lock the reply's own cleanup takes, so the message can't be left unanswered.
             if not reply or not (
                 await ChatMessages.has_queued_message(chat_id, parent_id)
-                or (reply.get('done') is False and await has_active_tasks(request.app.state.redis, chat_id))
+                or (reply.get('done') is False and await has_active_runs(request.app.state.redis, chat_id))
             ):
                 return False
             message = {
@@ -168,16 +208,18 @@ async def get_queued_messages(chat_id: str, user_id: str, reply_id: str) -> list
 
 
 async def has_upcoming_reply(request: Request, user_id: str, chat_id: str, message_id: str) -> bool:
-    """Whether this reply is followed by another without the user writing: a sub-agent has yet to report, or a
-    message is waiting."""
+    """Whether this reply is followed by another without the user writing: a subagent or a command has yet to
+    report, or a message is waiting."""
     # A sub-agent's task lasts until its report is added, so checking the tasks first can't miss one in between.
     # Replies after its report run as other tasks.
     for child in await Chats.get_children_by_parent_id(chat_id, user_id):
         meta = child.meta or {}
-        if meta.get('type') == 'subagent' and meta.get('delegation_id') in await list_task_ids_by_item_id(
+        if meta.get('type') == 'subagent' and meta.get('delegation_id') in await list_run_ids_by_item_id(
             request.app.state.redis, child.id
         ):
             return True
+    if await list_processes(request.app.state.redis, chat_id):
+        return True
     return bool(await ChatMessages.get_pending_message_metas(chat_id, message_id))
 
 
@@ -261,7 +303,7 @@ async def process_pending_internal_messages(
     reply as soon as it is saved, without waiting for its follow-ups, title and other background work."""
     lock = _parent_locks.setdefault(parent_chat_id, asyncio.Lock())
     if reply_id is None:
-        while await has_active_tasks(source_request.app.state.redis, parent_chat_id):
+        while await has_active_runs(source_request.app.state.redis, parent_chat_id):
             await asyncio.sleep(0.25)
     else:
         # The turn started below asks whether its parent reply is still running, without taking this lock.
@@ -270,11 +312,11 @@ async def process_pending_internal_messages(
             return
 
     async with lock:
-        if reply_id is None and await has_active_tasks(source_request.app.state.redis, parent_chat_id):
+        if reply_id is None and await has_active_runs(source_request.app.state.redis, parent_chat_id):
             return
 
         user = await Users.get_user_by_id(user_id)
-        if not user or user.role not in VERIFIED_USER_ROLES:
+        if not is_verified_user(user):
             return
 
         async with Chats._chat_transaction(parent_chat_id) as (session, chat):
@@ -282,6 +324,10 @@ async def process_pending_internal_messages(
                 return
 
             messages = await ChatMessages.get_messages_map_by_chat_id(parent_chat_id, db=session) or {}
+            # A reply waiting on the user's answer or approval has no run; its resumed run picks these up when done.
+            current = messages.get(chat.current_message_id) or {}
+            if current.get('done') is not True and has_pending_tool_approval(current.get('output')):
+                return
             pending = [
                 message
                 for message in messages.values()
@@ -291,7 +337,7 @@ async def process_pending_internal_messages(
                 and (
                     (
                         meta.get('internal') is True
-                        and meta.get('type') in ('subagent', 'message')
+                        and meta.get('type') in ('subagent', 'process', 'message')
                         and meta.get('status') in (None, 'pending')
                     )
                     or (meta.get('internal') is True and meta.get('type') == 'timer')
@@ -352,6 +398,15 @@ async def process_pending_internal_messages(
             elif kind == 'queued':
                 # The user's own words, answered as an ordinary message.
                 combined_meta = {}
+            elif kind == 'process':
+                process_ids = [
+                    message['meta']['process_id'] for message in batch if (message.get('meta') or {}).get('process_id')
+                ]
+                combined_meta = {'internal': True, 'type': 'process'}
+                if len(process_ids) == 1:
+                    combined_meta['process_id'] = process_ids[0]
+                elif process_ids:
+                    combined_meta['process_ids'] = process_ids
             else:
                 delegation_ids = [
                     message['meta']['delegation_id']
@@ -448,18 +503,6 @@ async def process_pending_internal_messages(
                         message_id, parent_chat_id, user_id, messages[message_id], db=session
                     )
 
-        from open_webui.socket.main import sio
-
-        await sio.emit(
-            'events',
-            {
-                'chat_id': parent_chat_id,
-                'message_id': assistant_message_id,
-                'data': {'type': 'chat:reload'},
-            },
-            room=f'user:{user.id}',
-        )
-
         chat_context = copy.deepcopy(run.get('chat_context') or {})
         # Runs saved before chat_context was introduced only have the assembled prompt.
         if run.get('chat_context') is None and run.get('system_prompt'):
@@ -494,7 +537,7 @@ async def process_pending_internal_messages(
                 *[
                     file
                     for file in user_message.get('files') or []
-                    if file.get('type') in ('doc', 'text', 'note', 'chat', 'collection', 'folder')
+                    if file.get('type') in ('doc', 'text', 'note', 'canvas', 'artifact', 'chat', 'collection', 'folder')
                     or (file.get('type') == 'file' and not is_raster_image_content_type(file.get('content_type')))
                 ],
             ],
@@ -508,6 +551,18 @@ async def process_pending_internal_messages(
         request.state.chat_context = chat_context
         await source_request.app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
 
+        from open_webui.socket.main import sio
+
+        await sio.emit(
+            'events',
+            {
+                'chat_id': parent_chat_id,
+                'message_id': assistant_message_id,
+                'data': {'type': 'chat:reload'},
+            },
+            room=f'user:{user.id}',
+        )
+
 
 async def insert_internal_message(
     request: Request, user: UserModel, chat_id: str, parent_id: str | None, content: str, meta: dict, run: dict
@@ -519,7 +574,6 @@ async def insert_internal_message(
         'childrenIds': [],
         'role': 'user',
         'content': content,
-        'model': run['model_id'],
         'meta': {'internal': True, **meta},
         'timestamp': int(time.time()),
     }
@@ -529,7 +583,7 @@ async def insert_internal_message(
                 return
             messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=session) or {}
             parent = messages.get(parent_id)
-            is_active = await has_active_tasks(request.app.state.redis, chat_id)
+            is_active = await has_active_runs(request.app.state.redis, chat_id)
             replies = [
                 reply
                 for reply_id, reply in messages.items()
@@ -539,6 +593,8 @@ async def insert_internal_message(
             ]
             if replies:
                 message['parentId'] = max(replies, key=lambda reply: reply.get('timestamp', 0))['id']
+            # The reply keeps the model the user picked, so a router model routes this turn again.
+            message['model'] = (messages.get(message['parentId']) or {}).get('model') or run['model_id']
             if is_active:
                 message['meta']['status'] = 'pending'
             if message['parentId'] in messages:
@@ -557,8 +613,120 @@ async def insert_internal_message(
             {'chat_id': chat_id, 'message_id': message['id'], 'data': {'type': 'chat:reload'}},
             room=f'user:{user.id}',
         )
-    if not await has_active_tasks(request.app.state.redis, chat_id):
+    if not await has_active_runs(request.app.state.redis, chat_id):
         await process_pending_internal_messages(request, chat_id, user.id, run)
+
+
+async def watch_process(request, user, metadata: dict, connection: dict, process: dict) -> None:
+    """List a command that outlasted its call under its chat until insert_process_message posts its result."""
+    redis = request.app.state.redis
+    chat_id = metadata['chat_id']
+    run_id = str(uuid4())
+    entry = {'id': run_id, 'command': process.get('command', ''), 'created_at': int(time.time())}
+    if redis:
+        await redis.hset(f'{REDIS_PROCESSES_KEY}:{chat_id}', run_id, JSONCodec.dumps(entry))
+    else:
+        _processes.setdefault(chat_id, {})[run_id] = entry
+    # A run, so an entry whose instance went down drops out of list_processes.
+    await create_run(
+        redis,
+        insert_process_message(request, user, metadata, connection, process, run_id),
+        id=f'{chat_id}:processes',
+        run_id=run_id,
+    )
+    from open_webui.socket.main import sio
+
+    await sio.emit('events', {'chat_id': chat_id, 'data': {'type': 'chat:children'}}, room=f'user:{user.id}')
+
+
+async def list_processes(redis, chat_id: str) -> list[dict]:
+    """The commands a chat is waiting on, oldest first."""
+    live = set(await list_run_ids_by_item_id(redis, f'{chat_id}:processes'))
+    if redis:
+        entries = [JSONCodec.loads(value) for value in await redis.hvals(f'{REDIS_PROCESSES_KEY}:{chat_id}')]
+        if stale := [entry['id'] for entry in entries if entry['id'] not in live]:
+            await redis.hdel(f'{REDIS_PROCESSES_KEY}:{chat_id}', *stale)
+    else:
+        entries = list(_processes.get(chat_id, {}).values())
+        for entry in entries:
+            if entry['id'] not in live:
+                _processes[chat_id].pop(entry['id'], None)
+        if chat_id in _processes and not _processes[chat_id]:
+            _processes.pop(chat_id, None)
+    return sorted((entry for entry in entries if entry['id'] in live), key=lambda entry: entry['created_at'])
+
+
+async def insert_process_message(request, user, metadata: dict, connection: dict, process: dict, run_id: str) -> None:
+    """Post a command that outlasted its call to the chat once it exits, which starts the chat's next reply."""
+    try:
+        base_url = get_machine_url(connection)
+        user_id = connection.get('instance_user_id', user.id)
+        query = urlencode({'user_id': user_id, 'offset': process.get('next_offset', 0)})
+        max_chars = await Config.get('tools.output_max_chars')
+        frame, output, truncated = {}, '', False
+        try:
+            # The same upstream connection the browser's command stream goes through (routers/machines.py).
+            async with get_machine_client(
+                base_url, user_id, service=connection.get('service', 'open_terminal')
+            ) as session:
+                async with session.ws_connect(
+                    f'{base_url.replace("https://", "wss://").replace("http://", "ws://")}'
+                    f'/execute/{quote(process["id"], safe="")}/status?{query}',
+                    headers={'X-User-Id': user.id, 'X-Session-Id': metadata['chat_id'], **machine_headers(connection)},
+                    ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                ) as upstream:
+                    key = connection.get('key', '') if connection.get('auth_type', 'bearer') == 'bearer' else ''
+                    await upstream.send_str(JSONCodec.dumps({'type': 'auth', 'token': normalize_bearer_token(key)}))
+                    # Open Terminal sends the output as it arrives and closes after the frame with the final status.
+                    async for message in upstream:
+                        if message.type != aiohttp.WSMsgType.TEXT:
+                            break
+                        frame = JSONCodec.loads(message.data)
+                        output += ''.join(entry.get('data', '') for entry in frame.get('output') or [])
+                        truncated = truncated or bool(frame.get('truncated'))
+                        if max_chars and len(output) > max_chars:
+                            output, truncated = output[-max_chars:], True
+        except Exception as error:
+            log.warning('Lost the stream of process %s (%s)', process['id'], type(error).__name__)
+    finally:
+        # The chat stops waiting on it here, before its result starts the next reply.
+        redis = request.app.state.redis
+        chat_id = metadata['chat_id']
+        if redis:
+            await redis.hdel(f'{REDIS_PROCESSES_KEY}:{chat_id}', run_id)
+        elif chat_id in _processes:
+            _processes[chat_id].pop(run_id, None)
+            if not _processes[chat_id]:
+                _processes.pop(chat_id, None)
+
+    status = frame.get('status')
+    # Whoever stopped it already knows.
+    if status == 'killed':
+        return
+    finished = status not in (None, 'running')
+    lines = [
+        f'[BACKGROUND PROCESS COMPLETE - {process["id"]}]',
+        'A command you started earlier has finished.'
+        if finished
+        else 'The connection to the machine was lost before this command finished. It may still be running; '
+        'check it with get_process_status.',
+        f'Command: {process.get("command", "")}',
+        f'Status: {status}   Exit code: {frame.get("exit_code")}' if finished else 'Status: unknown',
+        f'Log: {process.get("log_path", "")}',
+        '--- OUTPUT ---',
+        output,
+    ]
+    if truncated:
+        lines.append('[Truncated: only the end of the output is shown; read the log for the rest]')
+    await insert_internal_message(
+        request,
+        user,
+        metadata['chat_id'],
+        metadata.get('message_id'),
+        '\n'.join(lines),
+        {'type': 'process', 'process_id': process['id']},
+        get_pending_run(metadata, (metadata.get('model') or {}).get('id')),
+    )
 
 
 async def delegate(
@@ -567,6 +735,7 @@ async def delegate(
     *,
     title: str = '',
     file_ids: list[str] | None = None,
+    background: bool = True,
     model_id: str | None = None,
     request: Request,
     user_data: dict,
@@ -608,7 +777,7 @@ async def delegate(
         max_async = max(1, max_async)
 
     # A channel can't be continued later, and an automation's run ends with its reply.
-    background = is_saved_chat_id(parent_chat_id) and not metadata.get('automation_id')
+    background = background and is_saved_chat_id(parent_chat_id) and not metadata.get('automation_id')
 
     features = copy.deepcopy(metadata.get('features') or {})
     if (
@@ -638,7 +807,7 @@ async def delegate(
         available_ids = [model['id'] for model in available_models]
         if model_id not in available_ids:
             return (
-                f'Error: model {model_id} is not available for sub-agents. '
+                f'Error: model {model_id} is not available for subagents. '
                 f'Available models: {", ".join(available_ids) or "none"}. '
                 'Omit model_id to use the current model.'
             )
@@ -653,7 +822,7 @@ async def delegate(
             *(
                 file
                 for message in chat_messages.values()
-                if message.get('role') == 'user'
+                if message.get('role') == 'user' and message.get('user_id') == user_data['id']
                 for file in message.get('files') or []
                 if file.get('type') == 'image' or is_raster_image_content_type(file.get('content_type'))
             ),
@@ -699,11 +868,18 @@ async def delegate(
         prompt = f'{task}\n\n## Context\n{context}' if context else task
         prompt_files = delegated_files
         chat_context = copy.deepcopy(run.get('chat_context') or {})
+        # A sub-agent may run another model, so of the parent's params it keeps only these.
+        chat_context['params'] = {
+            key: value
+            for key, value in (chat_context.get('params') or {}).items()
+            if key in ('system', 'tool_approval_mode')
+        }
         system_messages = add_or_update_system_message(
             f'{str(config.get("subagents.system_prompt") or "").strip() or DEFAULT_SUBAGENT_SYSTEM_PROMPT}\n\n'
             f'The lead agent is chat {parent_chat_id}. The lead gets your final reply, so put all findings there. '
-            'Message it only if you are blocked.',
-            [*chat_context.get('messages', [])],
+            'Message it only if you are blocked. If a message wakes you later, the lead does not get your reply; '
+            'answer with send_message.',
+            [] if parent_chat_id.startswith('channel:') else [*chat_context.get('messages', [])],
             append=True,
         )
         user_message = {
@@ -766,7 +942,7 @@ async def delegate(
             },
         )
         if not chat:
-            raise RuntimeError('Failed to create sub-agent chat')
+            raise RuntimeError('Failed to create subagent chat')
     except Exception as exc:
         if background:
             async with _background_lock:
@@ -774,7 +950,7 @@ async def delegate(
         elif foreground_semaphore:
             foreground_semaphore.release()
         prefix = 'background ' if background else ''
-        return f'Error: failed to create {prefix}sub-agent: {exc}'
+        return f'Error: failed to create {prefix}subagent: {exc}'
 
     async def run_reserved() -> dict:
         from open_webui.socket.main import sio
@@ -825,7 +1001,7 @@ async def delegate(
                 return {
                     'status': 'error',
                     'summary': '',
-                    'error': 'Sub-agent chat or completion message no longer exists.',
+                    'error': 'Subagent chat or completion message no longer exists.',
                 }
 
             summary = message.get('content') or ''
@@ -847,7 +1023,7 @@ async def delegate(
                 summary = f'{summary[:max_output]}\n\n[output truncated]'
             error = message.get('error')
             if isinstance(error, dict):
-                error = error.get('content') or 'Sub-agent failed.'
+                error = error.get('content') or 'Subagent failed.'
             # Still paused: an automation has no one to approve it.
             pending = next(
                 (item for item in message.get('output') or [] if item.get('status') == 'pending'),
@@ -857,18 +1033,18 @@ async def delegate(
                 return {
                     'status': 'waiting',
                     'summary': summary,
-                    'error': f'Sub-agent has not finished. It is waiting for the user to approve {pending.get("name")}',
+                    'error': f'Subagent has not finished. It is waiting for the user to approve {pending.get("name")}',
                 }
             return {
                 'status': 'error' if error else 'completed',
-                'summary': summary or ('Sub-agent produced no output.' if not error else ''),
+                'summary': summary or ('Subagent produced no output.' if not error else ''),
                 'error': error,
             }
         except asyncio.CancelledError:
             await Chats.upsert_message_to_chat_by_id_and_message_id(
                 chat_id,
                 reply_id,
-                {'done': True, 'error': {'content': 'Sub-agent cancelled.'}},
+                {'done': True, 'error': {'content': 'Subagent cancelled.'}},
             )
             raise
         except Exception as exc:
@@ -911,7 +1087,7 @@ async def delegate(
             f'[ASYNC SUBAGENT COMPLETE - {delegation_id}]',
             (
                 'A background subagent you dispatched earlier has finished. '
-                'If other sub-agents are still running, reply with one line. '
+                'If other subagents are still running, reply with one line. '
                 'Otherwise answer in full using every report.'
             ),
             '',
@@ -953,11 +1129,11 @@ async def delegate(
         return result
 
     try:
-        _, child_task = await create_task(
+        _, child_task = await create_run(
             request.app.state.redis,
             run_background() if background else run_reserved(),
             id=chat_id,
-            task_id=delegation_id,
+            run_id=delegation_id,
         )
     except Exception as exc:
         if background:
@@ -987,13 +1163,13 @@ async def delegate(
     except asyncio.CancelledError:
         if asyncio.current_task() and asyncio.current_task().cancelling():
             raise
-        return 'Error: sub-agent was cancelled.'
+        return 'Error: subagent was cancelled.'
     except Exception as exc:
         return f'Error: {exc}'
 
     if result.get('status') != 'completed':
-        error_text = f'Error: {result.get("error") or "sub-agent failed."}\nSubagent chat: {chat_id}'
+        error_text = f'Error: {result.get("error") or "subagent failed."}\nSubagent chat: {chat_id}'
         if result.get('summary'):
             return f'{error_text}\nPartial output:\n{result["summary"]}'
         return error_text
-    return f'Subagent chat: {chat_id}\n\n{result.get("summary") or "Sub-agent produced no output."}'
+    return f'Subagent chat: {chat_id}\n\n{result.get("summary") or "Subagent produced no output."}'

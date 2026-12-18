@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { getContext, onMount, onDestroy, tick } from 'svelte';
-	import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.mjs?url';
+	import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.mjs?url';
 	import panzoom, { type PanZoom } from 'panzoom';
 	import { clampDocumentTargetPage } from '$lib/utils/documentPreview';
+	import { settings } from '$lib/stores';
 	import Spinner from './Spinner.svelte';
 	import { readPdfComments } from '$lib/utils/comments/pdf';
 	import { mapWordComments, type PdfTextRun } from '$lib/utils/comments/pdfAnchors';
@@ -467,7 +468,7 @@
 
 	const renderPage = async (wrapper: HTMLElement, forZoom: number) => {
 		const page = await pdfDoc!.getPage(Number(wrapper.dataset.pageNumber));
-		const pdfjs = await import('pdfjs-dist');
+		const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
 		const dpr = window.devicePixelRatio || 1;
 		const viewport = page.getViewport({ scale: 1 });
 		const cssScale = parseFloat(wrapper.style.width) / viewport.width;
@@ -709,7 +710,7 @@
 		comments = [];
 
 		try {
-			const pdfjs = await import('pdfjs-dist');
+			const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
 			pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 			let pdfData: ArrayBuffer | Uint8Array;
@@ -907,7 +908,10 @@
 			<!-- Pinch covers in/out on coarse pointers; reset has no gesture, so it stays -->
 			<button
 				type="button"
-				class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400 pointer-coarse:hidden"
+				class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400 {($settings?.highContrastMode ??
+				false)
+					? ''
+					: 'pointer-coarse:hidden'}"
 				on:click={zoomOut}
 				aria-label={$i18n.t('Zoom out')}
 			>
@@ -934,7 +938,10 @@
 			</button>
 			<button
 				type="button"
-				class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400 pointer-coarse:hidden"
+				class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400 {($settings?.highContrastMode ??
+				false)
+					? ''
+					: 'pointer-coarse:hidden'}"
 				on:click={zoomIn}
 				aria-label={$i18n.t('Zoom in')}
 			>

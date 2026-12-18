@@ -70,7 +70,9 @@ export const createNewChat = async (
 	token: string,
 	chat: object,
 	folderId: string | null,
-	variables: object | null = null
+	variables: object | null = null,
+	// The task the chat is started from; it must be in the same folder.
+	taskId: string | null = null
 ) => {
 	let error = null;
 
@@ -79,12 +81,13 @@ export const createNewChat = async (
 		headers: {
 			Accept: 'application/json',
 			'Content-Type': 'application/json',
-			authorization: `Bearer ${token}`
+			...(token && { authorization: `Bearer ${token}` })
 		},
 		body: JSON.stringify({
 			chat: chat,
 			...(variables !== null ? { variables } : {}),
-			folder_id: folderId ?? null
+			folder_id: folderId ?? null,
+			...(taskId ? { task_id: taskId } : {})
 		})
 	})
 		.then(async (res) => {
@@ -176,7 +179,7 @@ export const importChats = async (token: string, chats: object[]) => {
 		headers: {
 			Accept: 'application/json',
 			'Content-Type': 'application/json',
-			authorization: `Bearer ${token}`
+			...(token && { authorization: `Bearer ${token}` })
 		},
 		body: JSON.stringify({
 			chats
@@ -1148,7 +1151,11 @@ export const shareChatById = async (token: string, id: string, shareMode?: 'cont
 	return res;
 };
 
-export const updateChatFolderIdById = async (token: string, id: string, folderId?: string) => {
+export const updateChatFolderIdById = async (
+	token: string,
+	id: string,
+	folderId?: string | null
+) => {
 	let error = null;
 
 	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/folder`, {
@@ -1378,6 +1385,23 @@ export const updateChatParams = async (
 	return res.json();
 };
 
+export const addChatMessagesById = async (
+	token: string,
+	id: string,
+	messages: Record<string, unknown>
+) => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/messages`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			...(token && { authorization: `Bearer ${token}` })
+		},
+		body: JSON.stringify({ messages })
+	});
+	if (!res.ok) throw getErrorDetail(await res.json());
+	return res.json();
+};
+
 export const compactChatById = async (token: string, id: string, model?: string | null) => {
 	let error = null;
 
@@ -1482,7 +1506,7 @@ export const resolveChatMessageToolCall = async (
 export type ChatChild = {
 	id: string;
 	title: string;
-	type: 'subagent' | 'timer';
+	type: 'subagent' | 'process' | 'timer';
 	status: 'waiting' | 'running' | 'scheduled' | 'done';
 	created_at: number;
 	due_at: number | null;
@@ -1492,7 +1516,7 @@ export const getChatChildren = async (token: string, id: string): Promise<ChatCh
 	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/children`, {
 		headers: {
 			Accept: 'application/json',
-			authorization: `Bearer ${token}`
+			...(token && { authorization: `Bearer ${token}` })
 		}
 	});
 	if (!res.ok) throw getErrorDetail(await res.json());
@@ -1824,7 +1848,7 @@ export const downloadChatStats = async (
 		method: 'GET',
 		headers: {
 			'Content-Type': 'application/json',
-			Authorization: `Bearer ${token}`
+			...(token && { Authorization: `Bearer ${token}` })
 		}
 	}).catch((err) => {
 		console.error(err);

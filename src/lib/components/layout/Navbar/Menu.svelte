@@ -1,11 +1,12 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { getContext, setContext, tick } from 'svelte';
 
 	import fileSaver from 'file-saver';
 	const { saveAs } = fileSaver;
 
-	import { copyToClipboard, createMessagesList } from '$lib/utils';
+	import { copyToClipboard, createMessagesList, removeAllDetails } from '$lib/utils';
 	import { saveChatPdf, saveTextPdf } from '$lib/utils/pdf';
 	import { getOutputText } from '$lib/components/chat/Messages/structuredOutput';
 
@@ -14,10 +15,12 @@
 		temporaryChat,
 		theme,
 		user,
+		config,
 		settings,
 		folders,
 		visibleControls
 	} from '$lib/stores';
+	import type { FolderDetails } from '$lib/stores/folderStates';
 
 	import { getChatById } from '$lib/apis/chats';
 
@@ -36,6 +39,7 @@
 	import Messages from '$lib/components/chat/Messages.svelte';
 	import Download from '$lib/components/icons/Download.svelte';
 	import EditPencilIcon from '$lib/components/layout/Sidebar/icons/EditPencil.svelte';
+	import MoveIcon from '$lib/components/layout/Sidebar/icons/Move.svelte';
 
 	const i18n = getContext('i18n');
 	setContext('exporting', true);
@@ -58,15 +62,19 @@
 	/** Overrides the global temporary chat state for chats with their own (side chats). */
 	export let temporary: boolean | null = null;
 	$: isTemporary = temporary ?? $temporaryChat;
+	$: ownFolders = ($folders as FolderDetails[])
+		.filter((folder) => folder.user_id === $user?.id)
+		.sort((a, b) => b.updated_at - a.updated_at);
 
 	let showFullMessages = false;
 	let show = false;
+	let dropdown: Dropdown;
 
 	const getChatAsText = async () => {
 		const history = chat.chat.history;
 		const messages = createMessagesList(history, history.currentId);
 		const chatText = messages.reduce((a, message, i, arr) => {
-			const content = getOutputText(message.output) || message.content || '';
+			const content = getOutputText(message.output) || removeAllDetails(message.content ?? '');
 			return `${a}### ${message.role.toUpperCase()}\n${content}\n\n`;
 		}, '');
 
@@ -106,7 +114,7 @@
 			if ((chat?.id ?? '').startsWith('local') || isTemporary) {
 				chatObj = chat;
 			} else {
-				chatObj = await getChatById(localStorage.token, chat.id);
+				chatObj = await getChatById(getAccessToken(), chat.id);
 			}
 
 			let blob = new Blob([JSON.stringify([chatObj])], {
@@ -139,6 +147,7 @@
 {/if}
 
 <Dropdown
+	bind:this={dropdown}
 	bind:show
 	closeOnSelect
 	onOpenChange={(state) => {
@@ -242,6 +251,7 @@
 						draggable="false"
 						class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
 						on:click={() => {
+							dropdown.close();
 							downloadJSONExport();
 						}}
 					>
@@ -252,6 +262,7 @@
 						draggable="false"
 						class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
 						on:click={() => {
+							dropdown.close();
 							downloadTxt();
 						}}
 					>
@@ -262,6 +273,7 @@
 						draggable="false"
 						class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
 						on:click={() => {
+							dropdown.close();
 							toast.promise(downloadPdf(), {
 								loading: $i18n.t('Preparing download...'),
 								error: $i18n.t('Download failed')
@@ -309,23 +321,36 @@
 			{#if !readOnly && !isTemporary && chat?.id}
 				<hr class="border-base-50/30 dark:border-base-800/30 mx-1 my-0.5" />
 
-				{#if $folders.length > 0}
+				{#if chat?.folder_id || ownFolders.length > 0}
 					<DropdownSub contentClass="select-none z-50" maxWidth={200}>
 						<button
 							slot="trigger"
 							draggable="false"
 							class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
 						>
-							<Folder className="size-3.5" strokeWidth="1.5" />
+							<MoveIcon className="size-3.5" />
 
 							<div class="flex items-center">{$i18n.t('Move')}</div>
 						</button>
-						{#each $folders.sort((a, b) => b.updated_at - a.updated_at) as folder}
+						{#if chat?.folder_id}
+							<button
+								draggable="false"
+								class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-50/40 dark:hover:bg-base-800/40"
+								on:click={() => {
+									dropdown.close();
+									moveChatHandler(chat.id, null);
+								}}
+							>
+								<div class="flex items-center">{$i18n.t('No folder')}</div>
+							</button>
+						{/if}
+						{#each ownFolders as folder}
 							{#if folder?.id}
 								<button
 									draggable="false"
 									class="flex h-[1.6875rem] w-full items-center gap-2 overflow-hidden rounded-xl px-2 text-[0.8125rem] cursor-pointer hover:bg-base-50/40 dark:hover:bg-base-800/40"
 									on:click={() => {
+										dropdown.close();
 										moveChatHandler(chat.id, folder.id);
 									}}
 								>
@@ -354,20 +379,26 @@
 						</div>
 					</button>
 				{/if}
+			{/if}
 
-				{#if $user?.role === 'admin' || ($user?.permissions?.chat?.delete ?? true)}
-					<button
-						draggable="false"
-						class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
-						on:click={() => {
-							deleteChatHandler();
-						}}
-					>
-						<GarbageBin className="size-3.5" strokeWidth="1.5" />
-						<div class="flex items-center">{$i18n.t('Delete')}</div>
-					</button>
+			{#if !isTemporary && chat?.id && ($user?.role === 'admin' ? !readOnly || $config?.features?.enable_admin_chat_access : !readOnly && ($user?.permissions?.chat?.delete ?? true))}
+				{#if readOnly}
+					<hr class="border-base-50/30 dark:border-base-800/30 mx-1 my-0.5" />
 				{/if}
 
+				<button
+					draggable="false"
+					class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-[0.8125rem] cursor-pointer select-none hover:bg-base-50/40 dark:hover:bg-base-800/40"
+					on:click={() => {
+						deleteChatHandler();
+					}}
+				>
+					<GarbageBin className="size-3.5" strokeWidth="1.5" />
+					<div class="flex items-center">{$i18n.t('Delete')}</div>
+				</button>
+			{/if}
+
+			{#if !readOnly && !isTemporary && chat?.id}
 				{#if $visibleControls['chat.tags']}
 					<hr class="border-base-50/30 dark:border-base-800/30 mx-1 my-0.5" />
 

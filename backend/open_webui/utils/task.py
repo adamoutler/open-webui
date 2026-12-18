@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Optional
 
-from open_webui.config import DEFAULT_RAG_TEMPLATE
+from open_webui.config import DEFAULT_RETRIEVAL_PROMPT_TEMPLATE
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_content_from_message, get_last_user_message, get_messages_content
 
@@ -14,27 +14,27 @@ log = logging.getLogger(__name__)
 
 # Let the right tool be given for the work at hand,
 # not the one that flatters, but the one that serves.
-def get_task_model_id(default_model_id: str, task_model: str, task_model_external: str, models) -> str:
+def get_system_model_id(default_model_id: str, system_model: str, system_model_external: str, models) -> str:
     if default_model_id.startswith('agent:'):
         # Agent sessions cannot serve ordinary completion requests for background tasks.
         return next(
             (
                 model
-                for model in (task_model_external, task_model)
+                for model in (system_model_external, system_model)
                 if model and model in models and not model.startswith('agent:')
             ),
             default_model_id,
         )
-    task_model_id = default_model_id
-    # Use an available task model override for the local or external connection.
-    if models.get(task_model_id, {}).get('connection_type') == 'local':
-        if task_model and task_model in models:
-            task_model_id = task_model
+    system_model_id = default_model_id
+    # Use an available system model override for the local or external connection.
+    if models.get(system_model_id, {}).get('connection_type') == 'local':
+        if system_model and system_model in models:
+            system_model_id = system_model
     else:
-        if task_model_external and task_model_external in models:
-            task_model_id = task_model_external
+        if system_model_external and system_model_external in models:
+            system_model_id = system_model_external
 
-    return task_model_id
+    return system_model_id
 
 
 def prompt_variables_template(template: str, variables: dict[str, str]) -> str:
@@ -276,7 +276,7 @@ def replace_messages_variable(
 # but illuminate it, so that the answer serves the one who asked.
 async def rag_template(template: str, context: str, query: str):
     if template.strip() == '':
-        template = DEFAULT_RAG_TEMPLATE
+        template = DEFAULT_RETRIEVAL_PROMPT_TEMPLATE
 
     template = await prompt_template(template)
 
@@ -315,9 +315,9 @@ async def rag_template(template: str, context: str, query: str):
 
 async def render_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:
     """Fill {{prompt}}, {{MESSAGES}} and user variables in a task template."""
+    template = await prompt_template(template, user)
     template = replace_prompt_variable(template, get_last_user_message(messages) or '')
-    template = replace_messages_variable(template, messages)
-    return await prompt_template(template, user)
+    return replace_messages_variable(template, messages)
 
 
 async def title_generation_template(template: str, messages: list[dict], user: Optional[Any] = None) -> str:
@@ -349,11 +349,11 @@ async def follow_up_generation_template(
         normalized.append({**message, 'content': content})
     messages = normalized
 
+    template = await prompt_template(template, user)
     prompt = get_last_user_message(messages)
     template = replace_prompt_variable(template, prompt)
     template = replace_messages_variable(template, messages)
 
-    template = await prompt_template(template, user)
     return template
 
 
@@ -386,8 +386,8 @@ async def image_prompt_generation_template(template: str, messages: list[dict], 
 
 
 async def emoji_generation_template(template: str, prompt: str, user: Optional[Any] = None) -> str:
-    template = replace_prompt_variable(template, prompt)
     template = await prompt_template(template, user)
+    template = replace_prompt_variable(template, prompt)
 
     return template
 
@@ -399,11 +399,11 @@ async def autocomplete_generation_template(
     type: Optional[str] = None,
     user: Optional[Any] = None,
 ) -> str:
+    template = await prompt_template(template, user)
     template = template.replace('{{TYPE}}', type if type else '')
     template = replace_prompt_variable(template, prompt)
     template = replace_messages_variable(template, messages)
 
-    template = await prompt_template(template, user)
     return template
 
 

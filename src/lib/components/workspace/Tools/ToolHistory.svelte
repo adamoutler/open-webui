@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import Dropdown from '$lib/components/common/Dropdown.svelte';
@@ -44,10 +45,10 @@
 		loading = true;
 		error = '';
 		try {
-			history = await getToolHistory(localStorage.token, resource.id, page);
+			history = await getToolHistory(getAccessToken(), resource.id, page);
 			production =
 				history.find((entry) => entry.id === resource.version_id) ||
-				(await getToolHistoryEntry(localStorage.token, resource.id, resource.version_id));
+				(await getToolHistoryEntry(getAccessToken(), resource.id, resource.version_id));
 		} catch (e) {
 			error = message(e);
 		} finally {
@@ -65,7 +66,7 @@
 		}
 		selecting = true;
 		try {
-			const entry = await getToolHistoryEntry(localStorage.token, resource.id, id);
+			const entry = await getToolHistoryEntry(getAccessToken(), resource.id, id);
 			if (request === selection) {
 				selected = entry;
 			}
@@ -81,7 +82,7 @@
 			return;
 		deleting = true;
 		try {
-			await deleteToolHistoryVersion(localStorage.token, resource.id, deleteVersionId);
+			await deleteToolHistoryVersion(getAccessToken(), resource.id, deleteVersionId);
 			// Invalidate an in-flight preview response for the deleted version.
 			selection++;
 			selecting = false;
@@ -105,7 +106,7 @@
 		if (!selected || promoting || deleting) return;
 		promoting = true;
 		try {
-			const result = await setProductionToolVersion(localStorage.token, resource.id, selected.id);
+			const result = await setProductionToolVersion(getAccessToken(), resource.id, selected.id);
 			await onProduction(result);
 			selected = null;
 			production = null;
@@ -141,7 +142,6 @@
 	<Dropdown bind:show align="start">
 		<button
 			type="button"
-			aria-label={$i18n.t('Select version')}
 			class="flex min-w-0 items-center gap-1.5 text-xs text-base-500 hover:text-base-900 dark:hover:text-base-100"
 			disabled={disabled || promoting || deleting}
 			on:click={() => {
@@ -150,7 +150,7 @@
 			}}
 		>
 			<span>{selected ? selected.id.slice(0, 7) : $i18n.t('Production')}</span>
-			<ChevronDown className="size-3" />
+			<span class="sr-only">{$i18n.t('Select version')}</span><ChevronDown className="size-3" />
 		</button>
 		<div slot="content">
 			<DropdownMenu className="w-72 max-w-[calc(100vw-2rem)]">

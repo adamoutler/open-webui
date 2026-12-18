@@ -3,7 +3,7 @@
 	export let target: MachineTarget;
 	import { onMount, onDestroy, getContext, createEventDispatcher } from 'svelte';
 	import type { ListeningPort } from '$lib/apis/machines';
-	import { getListeningPorts, getPortProxyUrl, getMachineFeatures } from '$lib/apis/machines';
+	import { getListeningPorts, getMachineFeatures } from '$lib/apis/machines';
 	import { watchMachinePorts } from '$lib/apis/machines/events';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Icon from './Icon.svelte';
@@ -12,7 +12,6 @@
 	const dispatch = createEventDispatcher<{ previewPort: number }>();
 
 	export let active = true;
-	export let previewBaseUrl: string | null = null;
 
 	let ports: ListeningPort[] = [];
 	let loading = false;
@@ -61,11 +60,6 @@
 		dispatch('previewPort', port);
 	};
 
-	const openPortExternal = (port: number) => {
-		const url = getPortProxyUrl(previewBaseUrl ?? target.baseUrl, port);
-		window.open(url, '_blank', 'noopener,noreferrer');
-	};
-
 	// Only discover ports while the browser start view is visible.
 	$: configure(JSON.stringify([target.baseUrl, target.key, target.context]), mounted && active);
 	onMount(() => {
@@ -97,7 +91,11 @@
 					disabled={loading}
 					aria-label={$i18n.t('Refresh')}
 				>
-					<Icon name="refresh" size={11} strokeWidth={1.4} class={loading ? 'animate-spin' : ''} />
+					<Icon
+						name="refresh"
+						strokeWidth={1.4}
+						class="size-2.75 {loading ? 'animate-spin' : ''}"
+					/>
 				</button>
 			</Tooltip>
 		</span>
@@ -116,23 +114,14 @@
 						on:click={() => previewPort(port.port)}
 					>
 						<span
-							class="w-14 font-mono text-base-700 dark:text-base-200 shrink-0 text-left group-hover:text-blue-500 group-focus-within:text-blue-500 transition-colors"
+							class="w-14 font-mono text-base-700 dark:text-base-200 shrink-0 text-start group-hover:text-blue-500 group-focus-within:text-blue-500 transition-colors"
 						>
 							:{port.port}
 						</span>
-						<span class="text-base-500 dark:text-base-400 truncate flex-1 text-left">
+						<span class="text-base-500 dark:text-base-400 truncate flex-1 text-start">
 							{port.process ?? ''}
 						</span>
 					</button>
-					<Tooltip content={$i18n.t('Open in new tab')}>
-						<button
-							class="text-base-400 dark:text-base-500 transition shrink-0 flex size-6 items-center justify-center rounded hover:text-base-600 dark:hover:text-base-300"
-							aria-label={$i18n.t('Open in new tab')}
-							on:click={() => openPortExternal(port.port)}
-						>
-							<Icon name="external-link" size={12} strokeWidth={1.4} />
-						</button>
-					</Tooltip>
 				</div>
 			{/each}
 		{/if}

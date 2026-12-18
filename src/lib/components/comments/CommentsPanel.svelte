@@ -24,11 +24,19 @@
 	import { v4 as uuidv4 } from 'uuid';
 	export let view: CommentsRequest;
 	export let embedded = false;
+	// Inline in a page's flow: the page gives the padding and the scrolling.
+	export let inline = false;
 	export let modal = false;
 	export let onClose: () => void = () => {};
+	export let onLocate: ((comment: ResourceComment) => boolean) | undefined = undefined;
 	export let onCountChange: (count: number) => void = () => {};
 	let total: number | null = null;
 	const i18n = getContext<any>('i18n');
+	// Dynamic keys for i18next-parser.
+	// $i18n.t('Comment on this page')
+	// $i18n.t('Comment on this message')
+	// $i18n.t('Skill')
+	// $i18n.t('Tool')
 	const resourceLabels = {
 		model: 'Model',
 		knowledge: 'Knowledge',
@@ -36,7 +44,10 @@
 		skill: 'Skill',
 		tool: 'Tool',
 		note: 'Note',
-		chat: 'Chat'
+		chat: 'Chat',
+		// $i18n.t('Task')
+		task: 'Task',
+		canvas: 'Canvas'
 	};
 	let resource: CommentResource | null = null;
 	const subscriptionId = uuidv4();
@@ -226,7 +237,11 @@
 </script>
 
 <svelte:window on:focus={refresh} />
-<div class="flex flex-col min-h-0 w-full h-full {embedded ? '' : 'bg-base-0 dark:bg-base-900'}">
+<div
+	class="flex flex-col w-full {inline ? '' : 'min-h-0 h-full'} {embedded
+		? ''
+		: 'bg-base-0 dark:bg-base-900'}"
+>
 	{#if !embedded}
 		<header class="sticky top-0 flex min-h-10 shrink-0 items-center justify-between px-4 py-1.5">
 			<h2 class="flex items-center gap-1 font-normal text-sm" {title}>
@@ -255,7 +270,7 @@
 	{/if}
 	<div
 		bind:this={commentList}
-		class="flex-1 min-h-0 w-full overflow-y-auto will-change-transform"
+		class="w-full {inline ? '' : 'flex-1 min-h-0 overflow-y-auto will-change-transform'}"
 		class:flex={!items.length}
 		class:flex-col={!items.length}
 	>
@@ -275,14 +290,15 @@
 				>
 			</div>{/if}
 		{#if resource && !loading}
-			{#if !visibleItems.length && !error}<div
+			{#if !visibleItems.length && !error && !inline}<div
 					class="flex flex-1 items-center justify-center px-4 py-6 text-center text-xs text-base-500"
 				>
 					{$i18n.t('No comments yet')}
 				</div>{/if}
 			{#each visibleItems as comment (comment.id)}
-				<div class="mx-1.5 my-0.5">
-					<CommentItem {comment} onReply={reply} onChange={refresh} />
+				<!-- Inline in a page, comments line up with the text around them. -->
+				<div class="{inline ? '-mx-0.5' : 'mx-1.5'} my-0.5">
+					<CommentItem {comment} onReply={reply} onChange={refresh} {onLocate} />
 
 					{#if replyTo?.id === comment.id}
 						<div class="ms-4">
@@ -325,7 +341,8 @@
 		{/if}
 	</div>
 	{#if resource && !loading}
-		<div class="shrink-0 px-3 pt-1 pb-3 mt-2">
+		<!-- Inline in a page, the input comes first and lines up with the page's content. -->
+		<div class="shrink-0 {inline ? 'order-first pb-2' : 'px-3 pt-1 pb-3 mt-2'}">
 			{#key `${resourceQuery(resource)}:${composerVersion}`}
 				<CommentComposer
 					bind:this={composer}

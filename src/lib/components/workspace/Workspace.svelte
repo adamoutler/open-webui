@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import type { WorkspaceContext } from '$lib/types';
 	import { getPageContext } from '$lib/utils/page';
 	const { goto, url: pageUrl, tab: pageTab } = getPageContext();
@@ -12,7 +13,7 @@
 		showSidebar,
 		user,
 		mobile,
-		type WorkspaceAction,
+		settings,
 		type WorkspaceSection
 	} from '$lib/stores';
 
@@ -23,13 +24,11 @@
 	import { getToolList } from '$lib/apis/tools';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Sidebar from '$lib/components/icons/Sidebar.svelte';
-	import SplitCreateButton from '$lib/components/common/SplitCreateButton.svelte';
 	import { formatNumber } from '$lib/utils';
 
 	const i18n = getContext<Writable<i18nType>>('i18n');
 
 	import { writable } from 'svelte/store';
-	const workspaceActions = writable<WorkspaceAction[]>([]);
 	const workspaceCounts = writable<Record<WorkspaceSection, number | null>>({
 		models: null,
 		knowledge: null,
@@ -37,24 +36,16 @@
 		skills: null,
 		tools: null
 	});
-	setContext<WorkspaceContext>('workspace', { workspaceActions, workspaceCounts });
+	setContext<WorkspaceContext>('workspace', { workspaceCounts });
 
 	let loaded = false;
-	let lastPath = '';
 	let activeWorkspaceSection = '';
-	let visibleActions = [];
-
-	$: if ($pageUrl.pathname !== lastPath) {
-		lastPath = $pageUrl.pathname;
-		workspaceActions.set([]);
-	}
 
 	$: if (loaded && $pageUrl.pathname.startsWith('/workspace')) {
 		loadWorkspaceCounts();
 	}
 
 	$: activeWorkspaceSection = $pageUrl.pathname.split('/')[2] ?? '';
-	$: visibleActions = $workspaceActions.filter((action) => action.visible ?? true);
 
 	const getCount = (res: any) => res?.total ?? (Array.isArray(res) ? res.length : null);
 	const formatCount = (count: number | null) => formatNumber(count ?? 0);
@@ -70,16 +61,16 @@
 
 		const [modelRes, knowledgeRes, promptRes, skillRes, toolRes] = await Promise.all([
 			canViewModels
-				? getModelItems(localStorage.token, null, null, null, null, null, 1).catch(() => null)
+				? getModelItems(getAccessToken(), null, null, null, null, null, 1).catch(() => null)
 				: null,
 			canViewKnowledge
-				? searchKnowledgeBases(localStorage.token, null, null, 1, null).catch(() => null)
+				? searchKnowledgeBases(getAccessToken(), null, null, 1, null).catch(() => null)
 				: null,
 			canViewPrompts
-				? getPromptItems(localStorage.token, null, null, null, null, null, 1).catch(() => null)
+				? getPromptItems(getAccessToken(), null, null, null, null, null, 1).catch(() => null)
 				: null,
-			canViewSkills ? getSkillItems(localStorage.token, null, null, 1).catch(() => null) : null,
-			canViewTools ? getToolList(localStorage.token).catch(() => null) : null
+			canViewSkills ? getSkillItems(getAccessToken(), null, null, 1).catch(() => null) : null,
+			canViewTools ? getToolList(getAccessToken()).catch(() => null) : null
 		]);
 
 		workspaceCounts.set({
@@ -134,7 +125,7 @@
 			: ''} max-w-full"
 	>
 		<div class="flex h-full min-w-0 flex-1 flex-col">
-			<nav class="px-1.5 md:px-2.5 drag-region select-none">
+			<nav class="px-1.5 pb-0.5 md:px-2.5 drag-region select-none">
 				<div class="flex items-center gap-0.5 md:gap-1">
 					{#if $mobile && !pageTab}
 						<div class="{$showSidebar ? 'md:hidden' : ''} self-center flex flex-none items-center">
@@ -160,7 +151,7 @@
 
 					<div class="flex w-full items-center">
 						<div
-							class="flex min-w-0 mr-1.5 items-center gap-0.5 md:gap-1 scrollbar-none overflow-x-auto w-fit text-center text-sm font-normal bg-transparent py-1 touch-auto pointer-events-auto"
+							class="flex min-w-0 me-1.5 items-center gap-0.5 md:gap-1 scrollbar-none overflow-x-auto w-fit text-center text-sm font-normal bg-transparent py-1 touch-auto pointer-events-auto"
 							on:wheel={(e) => {
 								if (e.deltaY !== 0) {
 									e.preventDefault();
@@ -180,7 +171,9 @@
 									href="/workspace/models"
 								>
 									<span>{$i18n.t('Models')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.models)}
 									</span>
 								</a>
@@ -198,7 +191,9 @@
 									href="/workspace/knowledge"
 								>
 									<span>{$i18n.t('Knowledge')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.knowledge)}
 									</span>
 								</a>
@@ -216,7 +211,9 @@
 									href="/workspace/prompts"
 								>
 									<span>{$i18n.t('Prompts')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.prompts)}
 									</span>
 								</a>
@@ -234,7 +231,9 @@
 									href="/workspace/skills"
 								>
 									<span>{$i18n.t('Skills')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.skills)}
 									</span>
 								</a>
@@ -252,15 +251,13 @@
 									href="/workspace/tools"
 								>
 									<span>{$i18n.t('Tools')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.tools)}
 									</span>
 								</a>
 							{/if}
-						</div>
-
-						<div class="ml-auto flex shrink-0 items-center gap-1">
-							<SplitCreateButton actions={visibleActions} />
 						</div>
 					</div>
 

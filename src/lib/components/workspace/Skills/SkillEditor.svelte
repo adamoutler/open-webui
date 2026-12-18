@@ -1,6 +1,7 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext, onTabLeave } from '$lib/utils/page';
-	const { goto, tab: pageTab } = getPageContext();
+	const { goto, tab: pageTab, url: pageUrl } = getPageContext();
 
 	import CommentsDropdown from '$lib/components/comments/CommentsDropdown.svelte';
 	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
@@ -105,12 +106,12 @@
 		historyLoading = true;
 		historyError = false;
 		try {
-			history = await getSkillHistory(localStorage.token, id, historyPage);
+			history = await getSkillHistory(getAccessToken(), id, historyPage);
 			currentHistoryEntry =
 				history.find((entry) => entry.id === currentVersionId) ||
 				(currentHistoryEntry?.id === currentVersionId
 					? currentHistoryEntry
-					: await getSkillVersion(localStorage.token, id, currentVersionId!));
+					: await getSkillVersion(getAccessToken(), id, currentVersionId!));
 		} catch (error) {
 			historyError = true;
 			toast.error(skillError(error));
@@ -126,7 +127,7 @@
 		if (disabled || loading || !deleteVersionId || deleteVersionId === currentVersionId) return;
 		loading = true;
 		try {
-			await deleteSkillHistoryVersion(localStorage.token, id, deleteVersionId);
+			await deleteSkillHistoryVersion(getAccessToken(), id, deleteVersionId);
 			if (versionId === deleteVersionId) await reload();
 			historyPage = 1;
 			await loadHistory();
@@ -145,7 +146,7 @@
 		try {
 			const result = await (
 				await skillRequest(
-					localStorage.token,
+					getAccessToken(),
 					`/id/${id}/history/diff?${new URLSearchParams({ from_id: fromId, to_id: toId })}`
 				)
 			).json();
@@ -159,7 +160,7 @@
 	};
 	const selectVersion = async (selected: string) => {
 		try {
-			const entry = await getSkillVersion(localStorage.token, id, selected);
+			const entry = await getSkillVersion(getAccessToken(), id, selected);
 			name = entry.snapshot.name;
 			description = entry.snapshot.description || '';
 			meta = entry.snapshot.meta || {};
@@ -174,7 +175,7 @@
 	};
 	const reload = async () => {
 		try {
-			const latest = await getSkillById(localStorage.token, id);
+			const latest = await getSkillById(getAccessToken(), id);
 			currentVersionId = latest.version_id;
 			await selectVersion(latest.version_id);
 			conflict = false;
@@ -187,7 +188,7 @@
 		loading = true;
 		try {
 			const updated = await setProductionSkillVersion(
-				localStorage.token,
+				getAccessToken(),
 				id,
 				versionId!,
 				currentVersionId!
@@ -208,7 +209,7 @@
 	const exportVersion = async (format: 'json' | 'zip' | 'skill') => {
 		try {
 			saveAs(
-				await exportSkillBundle(localStorage.token, format, [id], versionId!),
+				await exportSkillBundle(getAccessToken(), format, [id], versionId!),
 				`${id}-${versionId?.slice(0, 7)}.${format}`
 			);
 		} catch (error) {
@@ -218,7 +219,7 @@
 	const saveCopy = async () => {
 		try {
 			const suffix = uuidv4().slice(0, 7);
-			const result = await createNewSkill(localStorage.token, {
+			const result = await createNewSkill(getAccessToken(), {
 				id: `${id}-${suffix}`,
 				name: `${name} (${suffix})`,
 				description,
@@ -305,7 +306,7 @@
 			accessGrants = skill?.access_grants === undefined ? [] : skill?.access_grants;
 		}
 		remember();
-		const requestedVersion = new URLSearchParams(location.search).get('version_id');
+		const requestedVersion = $pageUrl.searchParams.get('version_id');
 		if (edit && (requestedVersion || versionId))
 			await selectVersion(requestedVersion || versionId!);
 		ready = true;
@@ -342,7 +343,7 @@
 	onChange={async () => {
 		if (edit && skill?.id) {
 			try {
-				const saved = await updateSkillAccessGrants(localStorage.token, skill.id, accessGrants);
+				const saved = await updateSkillAccessGrants(getAccessToken(), skill.id, accessGrants);
 				savedAccessGrants = structuredClone(saved.access_grants);
 				toast.success($i18n.t('Saved'));
 			} catch (error) {
@@ -370,7 +371,7 @@
 				<ChevronLeft className="size-3" strokeWidth="2" />
 				<span>{$i18n.t('Back')}</span>
 			</button>
-			<div class="flex shrink-0 items-center gap-1 pr-0.5">
+			<div class="flex shrink-0 items-center gap-1 pe-0.5">
 				{#if edit && skill?.id}<CommentsDropdown
 						bind:view={comments}
 						deepLink
@@ -473,7 +474,7 @@
 						try {
 							return await (
 								await skillRequest(
-									localStorage.token,
+									getAccessToken(),
 									`/id/${id}/history/diff/file?${new URLSearchParams({ from_id: historyDiff.fromId, to_id: historyDiff.toId, path })}`
 								)
 							).json();
@@ -491,7 +492,7 @@
 					initialFiles={skill?.files || null}
 					{readOnly}
 					bind:dirty={fileDirty}
-					initialPath={new URLSearchParams(location.search).get('path') || 'SKILL.md'}
+					initialPath={$pageUrl.searchParams.get('path') || 'SKILL.md'}
 					onSave={submitHandler}
 					onContentChange={handleContentChange}
 					canExport={edit &&
@@ -513,7 +514,6 @@
 								>
 									<button
 										type="button"
-										aria-label={$i18n.t('Select version')}
 										class="flex h-7 max-w-full items-center gap-2 rounded-lg bg-transparent px-2 text-xs text-base-500 transition hover:text-base-900 dark:hover:text-base-100"
 									>
 										<span class="truncate"
@@ -523,7 +523,9 @@
 												? ` · ${selectedCommitMessage}`
 												: ''}</span
 										>
-										<ChevronDown className="size-3 shrink-0" />
+										<span class="sr-only">{$i18n.t('Select version')}</span><ChevronDown
+											className="size-3 shrink-0"
+										/>
 									</button>
 									<div slot="content">
 										<DropdownMenu
@@ -615,14 +617,14 @@
 			<div
 				class="flex w-full shrink-0 flex-wrap items-center gap-2 px-1 py-2 text-xs text-base-500"
 			>
-				<span class="mr-auto">{$i18n.t('Read Only')}</span>
-				<div class="ml-auto flex flex-wrap justify-end gap-2">
+				<span class="me-auto">{$i18n.t('Read Only')}</span>
+				<div class="ms-auto flex flex-wrap justify-end gap-2">
 					<button
 						type="button"
 						class="flex h-7 items-center rounded-lg bg-base-100 px-2.5 text-xs text-base-700 disabled:opacity-60 dark:bg-base-850 dark:text-base-200"
 						disabled={comparing || !!historyDiff}
 						on:click={compareToCurrent}
-						>{#if comparing}<Spinner className="mr-1.5 size-3" />{/if}{$i18n.t(
+						>{#if comparing}<Spinner className="me-1.5 size-3" />{/if}{$i18n.t(
 							'Compare to current'
 						)}</button
 					>

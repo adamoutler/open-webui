@@ -5,7 +5,7 @@
 
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import Modal from '$lib/components/common/Modal.svelte';
-	import { baseModels, models } from '$lib/stores';
+	import { baseModels, models, settings } from '$lib/stores';
 	import Plus from '$lib/components/icons/Plus.svelte';
 	import Minus from '$lib/components/icons/Minus.svelte';
 	import ChevronUp from '$lib/components/icons/ChevronUp.svelte';
@@ -57,6 +57,8 @@
 	let description = '';
 
 	const DEFAULT_DECISIONS = {
+		engine: 'decisions',
+		model_id: '',
 		api_base_url: 'https://api.openai.com/v1',
 		api_key: '',
 		model: 'gpt-6-luna',
@@ -229,7 +231,12 @@
 	}}
 />
 
-<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants accessRoles={['read']} />
+<AccessControlModal
+	bind:show={showAccessControlModal}
+	bind:accessGrants
+	allowTeams={false}
+	accessRoles={['read']}
+/>
 
 <Modal
 	ariaLabel={edit
@@ -360,7 +367,7 @@
 									/>
 
 									<div
-										class="absolute bottom-0 right-0 z-10 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100"
+										class="absolute bottom-0 end-0 z-10 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100"
 									>
 										<div class="m-1">
 											<div
@@ -397,12 +404,16 @@
 										{locale}
 										field="name"
 										placeholder={$i18n.t('Model Name')}
-										className="w-full bg-transparent text-sm text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-0 dark:placeholder:text-base-700"
+										className="w-full {($settings?.highContrastMode ?? false)
+											? 'min-h-6'
+											: ''} bg-transparent text-sm text-base-900 outline-hidden placeholder:text-base-300 dark:text-base-0 dark:placeholder:text-base-700"
 										required
 									/>
 								</div>
 								<input
-									class="block w-full bg-transparent py-0.5 text-xs text-base-500 outline-hidden placeholder:text-base-300 dark:text-base-500 dark:placeholder:text-base-700"
+									class="block w-full {($settings?.highContrastMode ?? false)
+										? 'min-h-6'
+										: ''} bg-transparent py-0.5 text-xs text-base-500 outline-hidden placeholder:text-base-300 dark:text-base-500 dark:placeholder:text-base-700"
 									type="text"
 									bind:value={id}
 									placeholder={$i18n.t('Model ID')}
@@ -662,36 +673,78 @@
 								<ModelSettingsSection
 									label={$i18n.t('settings.admin.models.routerModels.decisions.label')}
 									description={$i18n.t('settings.admin.models.routerModels.decisions.description')}
-									summary={decisions.model}
+									summary={decisions.engine === 'structured_outputs'
+										? (targetModels.find((m) => m.id === decisions.model_id)?.name ??
+											decisions.model_id)
+										: decisions.model}
 								>
 									<div class="flex flex-col w-full gap-1.5">
-										<input
-											class="w-full min-w-0 text-xs bg-transparent placeholder:text-base-300 dark:placeholder:text-base-700 outline-hidden"
-											type="text"
-											bind:value={decisions.api_base_url}
-											placeholder={$i18n.t('settings.admin.models.routerModels.decisionsUrl.label')}
-											aria-label={$i18n.t('settings.admin.models.routerModels.decisionsUrl.label')}
-											autocomplete="off"
-										/>
-										<SensitiveInput
-											bind:value={decisions.api_key}
-											placeholder={$i18n.t('settings.admin.models.routerModels.decisionsKey.label')}
-											inputClassName="text-xs!"
-											required={false}
-										/>
-										<div class="flex gap-2">
+										<select
+											class="w-full min-w-0 py-1 text-xs rounded-lg bg-transparent outline-hidden"
+											bind:value={decisions.engine}
+											aria-label={$i18n.t(
+												'settings.admin.models.routerModels.decisionsEngine.label'
+											)}
+										>
+											<option value="decisions" class="bg-base-50 dark:bg-base-700"
+												>Decisions API</option
+											>
+											<option value="structured_outputs" class="bg-base-50 dark:bg-base-700"
+												>Structured Outputs</option
+											>
+										</select>
+										{#if decisions.engine !== 'structured_outputs'}
 											<input
 												class="w-full min-w-0 text-xs bg-transparent placeholder:text-base-300 dark:placeholder:text-base-700 outline-hidden"
 												type="text"
-												bind:value={decisions.model}
+												bind:value={decisions.api_base_url}
 												placeholder={$i18n.t(
-													'settings.admin.models.routerModels.decisionsModel.label'
+													'settings.admin.models.routerModels.decisionsUrl.label'
 												)}
 												aria-label={$i18n.t(
-													'settings.admin.models.routerModels.decisionsModel.label'
+													'settings.admin.models.routerModels.decisionsUrl.label'
 												)}
 												autocomplete="off"
 											/>
+											<SensitiveInput
+												bind:value={decisions.api_key}
+												placeholder={$i18n.t(
+													'settings.admin.models.routerModels.decisionsKey.label'
+												)}
+												inputClassName="text-xs!"
+												required={false}
+											/>
+										{/if}
+										<div class="flex gap-2">
+											{#if decisions.engine === 'structured_outputs'}
+												<select
+													class="w-full min-w-0 py-1 text-xs rounded-lg bg-transparent outline-hidden {decisions.model_id
+														? ''
+														: 'text-base-500'}"
+													bind:value={decisions.model_id}
+													aria-label={$i18n.t('Select a model')}
+												>
+													<option value="" disabled>{$i18n.t('Select a model')}</option>
+													{#each targetModels as targetModel}
+														<option value={targetModel.id} class="bg-base-50 dark:bg-base-700"
+															>{targetModel.name}</option
+														>
+													{/each}
+												</select>
+											{:else}
+												<input
+													class="w-full min-w-0 text-xs bg-transparent placeholder:text-base-300 dark:placeholder:text-base-700 outline-hidden"
+													type="text"
+													bind:value={decisions.model}
+													placeholder={$i18n.t(
+														'settings.admin.models.routerModels.decisionsModel.label'
+													)}
+													aria-label={$i18n.t(
+														'settings.admin.models.routerModels.decisionsModel.label'
+													)}
+													autocomplete="off"
+												/>
+											{/if}
 											<input
 												class="w-20 shrink-0 text-xs bg-transparent outline-hidden"
 												type="number"
@@ -718,7 +771,7 @@
 							{/if}
 						</div>
 
-						<div class="mt-3 text-[0.6875rem] text-base-400 dark:text-base-600">
+						<div class="mt-3 text-[0.6875rem] text-base-500 dark:text-base-400">
 							{$i18n.t('People also need access to the models this router model uses.')}
 						</div>
 					</div>

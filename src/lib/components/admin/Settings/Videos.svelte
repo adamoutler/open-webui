@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { onMount, getContext } from 'svelte';
 
@@ -33,7 +34,7 @@
 
 	// Every model the connections offer, synced ones included, as the backend lists them.
 	const loadConnectionModels = async () => {
-		connectionModels = (await getVideoConnectionModels(localStorage.token).catch(() => [])) ?? [];
+		connectionModels = (await getVideoConnectionModels(getAccessToken()).catch(() => [])) ?? [];
 	};
 
 	$: modelOptions = connectionModels.map((model) => ({
@@ -42,7 +43,7 @@
 	}));
 
 	const save = async (next: VideosConfig) => {
-		const res = await updateConfig(localStorage.token, next).catch((error) => {
+		const res = await updateConfig(getAccessToken(), next).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -81,7 +82,7 @@
 	onMount(async () => {
 		if ($user?.role !== 'admin') return;
 
-		const res = await getConfig(localStorage.token).catch((error) => {
+		const res = await getConfig(getAccessToken()).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
@@ -116,7 +117,7 @@
 			{#if config.ENABLE_VIDEO_GENERATION}
 				<div>
 					<div class="mb-2 flex items-center justify-between gap-4">
-						<div class="text-xs text-base-600 dark:text-base-400">
+						<div class="text-xs text-base-800 dark:text-base-200">
 							{$i18n.t('settings.admin.videos.manageVideoConnections.label')}
 						</div>
 

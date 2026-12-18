@@ -1,8 +1,10 @@
 <script>
+	import { getAccessToken } from '$lib/stores/session';
 	import { createEventDispatcher, getContext } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
 	import { addNewMemory, updateMemoryById } from '$lib/apis/memories';
+	import { settings } from '$lib/stores';
 
 	import Modal from '$lib/components/common/Modal.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -25,7 +27,7 @@
 	$: edit = !!memory?.id;
 	$: if (show) {
 		content = memory?.content ?? '';
-		type = memory?.type ?? 'user';
+		type = memory?.type ?? (folderId ? 'context' : 'user');
 		path = memory?.path ?? '';
 	}
 
@@ -34,8 +36,8 @@
 
 		const res = await (
 			edit
-				? updateMemoryById(localStorage.token, memory.id, content, type, path)
-				: addNewMemory(localStorage.token, content, type, path, folderId)
+				? updateMemoryById(getAccessToken(), memory.id, content, type, path)
+				: addNewMemory(getAccessToken(), content, type, path, folderId)
 		).catch((error) => {
 			toast.error(`${error}`);
 			return null;
@@ -104,7 +106,9 @@
 						<div class="flex flex-col w-full mt-1.5">
 							<label for="memory-path" class="mb-0.5 text-xs text-base-500">
 								{$i18n.t('Path')}
-								<span class="opacity-50">({$i18n.t('optional')})</span>
+								<span class={($settings?.highContrastMode ?? false) ? '' : 'opacity-50'}
+									>({$i18n.t('optional')})</span
+								>
 							</label>
 
 							<input

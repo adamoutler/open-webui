@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext } from '$lib/utils/page';
 	const { active } = getPageContext();
 	import { v4 as uuidv4 } from 'uuid';
@@ -198,7 +199,7 @@
 					: file.content
 			]);
 		if (file.upload) return file.upload;
-		return getSkillFile(localStorage.token, skillId, versionId!, file.sourcePath || file.path);
+		return getSkillFile(getAccessToken(), skillId, versionId!, file.sourcePath || file.path);
 	};
 	const resolveRelative = (href: string, base: string) => {
 		if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('/') || href.startsWith('#'))
@@ -307,7 +308,7 @@
 		const key = loadKey;
 		try {
 			if (versionId) {
-				const result = await getSkillFiles(localStorage.token, skillId, versionId);
+				const result = await getSkillFiles(getAccessToken(), skillId, versionId);
 				if (key !== loadKey) return;
 				files = result.files.map((file: SkillFileSummary) => ({ ...file, sourcePath: file.path }));
 			} else
@@ -524,7 +525,7 @@
 		// Reconcile structural edits against original paths. New draft files never reach the server until save.
 		const original = new Set(files.map((f) => f.sourcePath).filter(Boolean));
 		const baseline = versionId
-			? (await getSkillFiles(localStorage.token, skillId, versionId)).files
+			? (await getSkillFiles(getAccessToken(), skillId, versionId)).files
 			: [];
 		const changes: SkillFileOperation[] = baseline
 			.filter((f: SkillFileSummary) => !original.has(f.path) && f.path !== 'SKILL.md')
@@ -550,11 +551,12 @@
 
 <svelte:window
 	on:keydown={(event) => {
+		if (event.isComposing || event.keyCode === 229) return;
 		if (
 			$active &&
 			event.key === 'Escape' &&
 			!event.defaultPrevented &&
-			!document.querySelector('.modal, [role="menu"]')
+			!document.querySelector('.modal, [role="menu"], [data-dropdown]')
 		)
 			selectedPaths = new Set();
 	}}
@@ -643,7 +645,7 @@
 				<button
 					type="button"
 					aria-label={$i18n.t('Back to files')}
-					class="flex shrink-0 items-center gap-1 whitespace-nowrap py-0.5 pr-1 text-base-500 hover:text-base-900 dark:hover:text-base-100"
+					class="flex shrink-0 items-center gap-1 whitespace-nowrap py-0.5 pe-1 text-base-500 hover:text-base-900 dark:hover:text-base-100"
 					on:click={() => {
 						flush();
 						showFileDrawer = false;
@@ -737,10 +739,10 @@
 {#snippet createInput()}
 	{#if creating && !readOnly}
 		<div
-			class="flex h-7 items-center gap-1.5 pr-2"
+			class="flex h-7 items-center gap-1.5 pe-2"
 			style:padding-left={`${26 + currentPath.split('/').filter(Boolean).length * 16}px`}
 		>
-			<FileTypeIcon name={newName} type={creating} size={14} />
+			<FileTypeIcon name={newName} type={creating} />
 			<input
 				bind:this={newNameInput}
 				bind:value={newName}
@@ -748,6 +750,7 @@
 				placeholder={creating === 'file' ? $i18n.t('File name') : $i18n.t('Folder name')}
 				aria-label={creating === 'file' ? $i18n.t('File name') : $i18n.t('Folder name')}
 				on:keydown={(event) => {
+					if (event.isComposing || event.keyCode === 229) return;
 					if (event.key === 'Enter') {
 						event.preventDefault();
 						event.stopPropagation();

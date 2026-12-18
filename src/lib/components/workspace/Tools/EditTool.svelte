@@ -1,10 +1,11 @@
 <script>
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext } from '$lib/utils/page';
 	const { goto, url: pageUrl } = getPageContext();
 
 	import { getToolById, getTools, updateToolById } from '$lib/apis/tools';
 	import Spinner from '$lib/components/common/Spinner.svelte';
-	import ToolkitEditor from '$lib/components/workspace/Tools/ToolkitEditor.svelte';
+	import ToolEditor from '$lib/components/workspace/Tools/ToolEditor.svelte';
 	import { WEBUI_VERSION } from '$lib/constants';
 	import { tools } from '$lib/stores';
 	import { compareVersion, extractFrontmatter } from '$lib/utils';
@@ -36,7 +37,7 @@
 			return;
 		}
 
-		const res = await updateToolById(localStorage.token, tool.id, {
+		const res = await updateToolById(getAccessToken(), tool.id, {
 			id: data.id,
 			name: data.name,
 			meta: data.meta,
@@ -50,7 +51,7 @@
 
 		if (res) {
 			toast.success($i18n.t('Tool updated successfully'));
-			tools.set(await getTools(localStorage.token));
+			tools.set(await getTools(getAccessToken()));
 
 			// await goto('/workspace/tools');
 		}
@@ -62,7 +63,7 @@
 		const id = $pageUrl.searchParams.get('id');
 
 		if (id) {
-			const res = await getToolById(localStorage.token, id).catch((error) => {
+			const res = await getToolById(getAccessToken(), id).catch((error) => {
 				toast.error(`${error}`);
 				goto('/workspace/tools');
 				return null;
@@ -88,7 +89,7 @@
 
 {#if tool}
 	<div class="h-full min-w-0 overflow-x-hidden">
-		<ToolkitEditor
+		<ToolEditor
 			edit={true}
 			id={tool.id}
 			name={tool.name}
@@ -97,7 +98,7 @@
 			accessGrants={tool.access_grants ?? []}
 			version_id={tool.version_id}
 			onProduction={async () => {
-				tools.set(await getTools(localStorage.token));
+				tools.set(await getTools(getAccessToken()));
 			}}
 			onSave={saveHandler}
 		/>

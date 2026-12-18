@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import datetime
 import logging
 import re
 import time
@@ -15,23 +14,28 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response
 from ldap3 import NONE, Connection, Server, Tls
 from ldap3.utils.conv import escape_filter_chars
-from ldap3.utils.dn import parse_dn
+from ldap3.utils.dn import escape_rdn, parse_dn
 from open_webui.config import (
+    BROWSER_SESSION_MAX_AGE_KEY,
     ENABLE_PASSWORD_AUTH,
+    ENABLE_REAUTHENTICATION,
+    ENABLE_REAUTHENTICATION_KEY,
     OAUTH_PROVIDERS,
+    REAUTHENTICATION_MAX_AGE,
+    REAUTHENTICATION_MAX_AGE_KEY,
     oauth_client_kwargs,
+    reauthentication_seconds,
 )
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import (
     AIOHTTP_CLIENT_SESSION_SSL,
+    ENABLE_BEARER_SESSIONS,
     ENABLE_INITIAL_ADMIN_SIGNUP,
     ENABLE_OAUTH_TOKEN_EXCHANGE,
     OAUTH_TOKEN_EXCHANGE_RATE_LIMIT,
     OAUTH_TOKEN_EXCHANGE_RATE_LIMIT_WINDOW,
     OAUTH_TOKEN_EXCHANGE_TRUSTED_CLIENT_IDS,
     WEBUI_AUTH,
-    WEBUI_AUTH_COOKIE_SAME_SITE,
-    WEBUI_AUTH_COOKIE_SECURE,
     WEBUI_AUTH_SIGNOUT_REDIRECT_URL,
     WEBUI_AUTH_TRUSTED_EMAIL_HEADER,
     WEBUI_AUTH_TRUSTED_GROUPS_HEADER,
@@ -65,12 +69,12 @@ from open_webui.models.users import (
     UserProfileImageResponse,
     Users,
 )
+from open_webui.routers import sessions
 from open_webui.routers.mfa import MfaRoute
 from open_webui.utils.access_control import get_permissions, has_permission
 from open_webui.utils.auth import (
     create_api_key,
     create_signin_response,
-    create_token,
     decode_token,
     get_admin_user,
     get_current_user,
@@ -79,20 +83,28 @@ from open_webui.utils.auth import (
     get_password_hash,
     get_verified_human_user,
     get_verified_user,
-    invalidate_token,
+    require_recent_auth,
+    revoke_session,
     validate_password,
     verify_password,
 )
 from open_webui.utils.groups import apply_default_group_assignment
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.mfa import MFA_CONFIG_KEYS, MfaConfigForm, get_mfa_config, limit_account, update_mfa_config
-from open_webui.utils.misc import parse_duration, validate_email_format
+from open_webui.utils.misc import validate_email_format
 from open_webui.utils.rate_limit import RateLimiter
-from pydantic import BaseModel, Field, StrictStr, field_validator
+from open_webui.utils.sessions import (
+    REFRESH_COOKIE,
+    clear_browser_cookies,
+    is_browser_request,
+    require_bearer_sessions,
+    require_same_origin,
+    session_max_age_seconds,
+    start_session,
+)
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, StrictStr, field_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from open_webui.routers import sessions
 
 router = APIRouter(route_class=MfaRoute)
 router.include_router(sessions.router, prefix='/sessions')
@@ -128,7 +140,9 @@ ADMIN_CONFIG_KEYS = {
     'DEFAULT_GROUP_ID': 'ui.default_group_id',
     'DEFAULT_INTERFACE_SETTINGS': 'ui.default_interface_settings',
     'I18N': 'ui.i18n',
-    'JWT_EXPIRES_IN': 'auth.jwt_expiry',
+    'BROWSER_SESSION_MAX_AGE': BROWSER_SESSION_MAX_AGE_KEY,
+    'ENABLE_REAUTHENTICATION': ENABLE_REAUTHENTICATION_KEY,
+    'REAUTHENTICATION_MAX_AGE': REAUTHENTICATION_MAX_AGE_KEY,
     'ENABLE_COMMUNITY_SHARING': 'ui.enable_community_sharing',
     'ENABLE_MESSAGE_RATING': 'ui.enable_message_rating',
     'ENABLE_FOLDERS': 'folders.enable',
@@ -136,15 +150,24 @@ ADMIN_CONFIG_KEYS = {
     'AUTOMATION_MAX_COUNT': 'automations.max_count',
     'AUTOMATION_MIN_INTERVAL': 'automations.min_interval',
     'AUTOMATION_MAX_CONCURRENT': 'automations.max_concurrent',
+    'AUTOMATION_CODE_TIMEOUT': 'automations.code_timeout',
     'ENABLE_AUTOMATIONS': 'automations.enable',
     'ENABLE_AUTOMATION_WEBHOOKS': 'automations.webhooks.enable',
     'ENABLE_CHANNELS': 'channels.enable',
+    'ENABLE_TEAMS': 'teams.enable',
+    'ENABLE_TASKS': 'tasks.enable',
+    'ENABLE_CANVAS': 'canvas.enable',
+    'ENABLE_ARTIFACTS': 'artifacts.enable',
     'ENABLE_COMMENTS': 'comments.enable',
     'ENABLE_NOTIFICATIONS': 'notifications.enable',
     'ENABLE_ENCRYPTED_CHANNELS': 'channels.encryption.enable',
     'ENABLE_APPS': 'apps.enable',
+    'ENABLE_TETHER': 'tether.enable',
     'CHANNEL_MODEL_RESPONSE_MODE': 'channels.model_response_mode',
     'ENABLE_CALENDAR': 'calendar.enable',
+    'ENABLE_CALENDAR_SUBSCRIPTIONS': 'calendar.subscriptions.enable',
+    'ENABLE_CALENDAR_PUBLISHING': 'calendar.publishing.enable',
+    'ENABLE_CALENDAR_CALDAV': 'calendar.caldav.enable',
     'ENABLE_MEMORIES': 'memories.enable',
     'ENABLE_MEMORY_SYSTEM_CONTEXT': 'memories.system_context.enable',
     'ENABLE_SKILL_LAZY_LOADING': 'skills.lazy_loading.enable',
@@ -152,6 +175,8 @@ ADMIN_CONFIG_KEYS = {
     'SKILL_PREVIEW_MAX_CHARS': 'skills.preview_max_chars',
     'VIEW_CHAT_MAX_CHARS': 'chats.view_max_chars',
     'TOOL_OUTPUT_MAX_CHARS': 'tools.output_max_chars',
+    'ENABLE_TOOL_SANDBOX': 'tools.sandbox.enable',
+    'TOOL_SANDBOX_ENGINE': 'tools.sandbox.engine',
     'ENABLE_NOTES': 'notes.enable',
     'ENABLE_USER_WEBHOOKS': 'ui.enable_user_webhooks',
     'ENABLE_USER_STATUS': 'users.enable_status',
@@ -197,46 +222,11 @@ async def get_session_user(
     user=Depends(get_human_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    token = None
-    auth_header = request.headers.get('Authorization')
-    if auth_header:
-        auth_token = get_http_authorization_cred(auth_header)
-        if auth_token is not None:
-            token = auth_token.credentials
-    if token is None:
-        token = request.cookies.get('token')
-    if token is None and getattr(request.state, 'token', None):
-        token = request.state.token.credentials
-    data = decode_token(token) if token else None
-
-    expires_at = None
-
-    if data:
-        expires_at = data.get('exp')
-
-        if (expires_at is not None) and int(time.time()) > expires_at:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=ERROR_MESSAGES.INVALID_TOKEN,
-            )
-
-        # Set the cookie token
-        max_age = int(expires_at - time.time()) if expires_at else None
-        response.set_cookie(
-            key='token',
-            value=token,
-            expires=(datetime.datetime.fromtimestamp(expires_at, datetime.timezone.utc) if expires_at else None),
-            httponly=True,  # Ensures the cookie is not accessible via JavaScript
-            samesite=WEBUI_AUTH_COOKIE_SAME_SITE,
-            secure=WEBUI_AUTH_COOKIE_SECURE,
-            **({'max_age': max_age} if max_age is not None else {}),
-        )
-
+    response.headers['Cache-Control'] = 'no-store'
+    expires_at = request.state.claims.get('exp')
     user_permissions = await get_permissions(user.id, await Config.get('user.permissions'), db=db)
 
     response_data = {
-        'token': token,
-        'token_type': 'Bearer',
         'expires_at': expires_at,
         'id': user.id,
         'email': user.email,
@@ -416,14 +406,25 @@ def extract_group_cn_from_dn(group_dn: str) -> str | None:
     return None
 
 
+def require_login_method(request: Request):
+    # Refuse disabled logins before signup or directory provisioning can create an account.
+    if not is_browser_request(request):
+        require_bearer_sessions()
+
+
 # LDAP Authentication
-@router.post('/ldap', response_model=SigninResult)
+@router.post('/ldap', response_model=SigninResult, dependencies=[Depends(require_login_method)])
 async def ldap_auth(
     request: Request,
     response: Response,
     form_data: LdapForm,
     db: AsyncSession = Depends(get_async_session),
 ):
+    user = await authenticate_ldap(request, form_data, db)
+    return await create_signin_response(request, user, db, response, source='ldap')
+
+
+async def authenticate_ldap(request, form_data, db, *, expected_user_id=None):
     # Security checks FIRST - before loading any config
     if not await Config.get('ldap.enable'):
         raise HTTPException(400, detail='LDAP authentication is not enabled')
@@ -441,6 +442,15 @@ async def ldap_auth(
     # which would grant access without valid credentials.
     if not form_data.password or not form_data.password.strip():
         raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+
+    # Directories ignore case and extra spaces in names, so the limit must too.
+    if await signin_rate_limiter.is_limited(
+        request.app.state.redis, 'ldap:' + ' '.join(form_data.user.lower().split())
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
+        )
 
     # NOW load LDAP config variables
     LDAP_SERVER_LABEL = await Config.get('ldap.server.label')
@@ -477,6 +487,12 @@ async def ldap_auth(
             use_ssl=LDAP_USE_TLS,
             tls=tls,
         )
+        # With %s in the Application DN, search as the person signing in
+        # instead of a service account.
+        bind_as_user = '%s' in (LDAP_APP_DN or '')
+        if bind_as_user:
+            LDAP_APP_DN = LDAP_APP_DN.replace('%s', escape_rdn(form_data.user))
+            LDAP_APP_PASSWORD = form_data.password
         connection_app = Connection(
             server,
             LDAP_APP_DN,
@@ -485,7 +501,10 @@ async def ldap_auth(
             authentication='SIMPLE' if LDAP_APP_DN else 'ANONYMOUS',
         )
         if not await asyncio.to_thread(connection_app.bind):
-            raise HTTPException(400, detail='Application account bind failed')
+            raise HTTPException(
+                400,
+                detail=ERROR_MESSAGES.INVALID_CRED if bind_as_user else 'Application account bind failed',
+            )
 
         ENABLE_LDAP_GROUP_MANAGEMENT = await Config.get('ldap.group.enable_management')
         ENABLE_LDAP_GROUP_CREATION = await Config.get('ldap.group.enable_creation')
@@ -498,8 +517,8 @@ async def ldap_auth(
         ]
         if ENABLE_LDAP_GROUP_MANAGEMENT:
             search_attributes.append(f'{LDAP_ATTRIBUTE_FOR_GROUPS}')
-            log.info('LDAP Group Management enabled. Adding %s to search attributes', LDAP_ATTRIBUTE_FOR_GROUPS)
-        log.info('LDAP search attributes: %s', search_attributes)
+            log.debug('LDAP Group Management enabled. Adding %s to search attributes', LDAP_ATTRIBUTE_FOR_GROUPS)
+        log.debug('LDAP search attributes: %s', search_attributes)
 
         search_success = await asyncio.to_thread(
             connection_app.search,
@@ -540,30 +559,30 @@ async def ldap_auth(
         user_groups = []
         if ENABLE_LDAP_GROUP_MANAGEMENT and LDAP_ATTRIBUTE_FOR_GROUPS in entry:
             group_dns = entry[LDAP_ATTRIBUTE_FOR_GROUPS]
-            log.info('LDAP raw group DNs for user %s: %s', username_list, group_dns)
+            log.debug('LDAP raw group DNs for user %s: %s', username_list, group_dns)
 
             if group_dns:
-                log.info('LDAP group_dns original: %s', group_dns)
-                log.info('LDAP group_dns type: %s', type(group_dns))
-                log.info('LDAP group_dns length: %s', len(group_dns))
+                log.debug('LDAP group_dns original: %s', group_dns)
+                log.debug('LDAP group_dns type: %s', type(group_dns))
+                log.debug('LDAP group_dns length: %s', len(group_dns))
 
                 if hasattr(group_dns, 'value'):
                     group_dns = group_dns.value
-                    log.info('Extracted .value property: %s', group_dns)
+                    log.debug('Extracted .value property: %s', group_dns)
                 elif hasattr(group_dns, '__iter__') and not isinstance(group_dns, (str, bytes)):
                     group_dns = list(group_dns)
-                    log.info('Converted to list: %s', group_dns)
+                    log.debug('Converted to list: %s', group_dns)
 
                 if isinstance(group_dns, list):
                     group_dns = [str(item) for item in group_dns]
                 else:
                     group_dns = [str(group_dns)]
 
-                log.info('LDAP group_dns after processing - type: %s, length: %s', type(group_dns), len(group_dns))
+                log.debug('LDAP group_dns after processing - type: %s, length: %s', type(group_dns), len(group_dns))
 
                 for group_idx, group_dn in enumerate(group_dns):
                     group_dn = str(group_dn)
-                    log.info('Processing group DN #%s: %s', group_idx + 1, group_dn)
+                    log.debug('Processing group DN #%s: %s', group_idx + 1, group_dn)
 
                     try:
                         group_cn = extract_group_cn_from_dn(group_dn)
@@ -588,6 +607,7 @@ async def ldap_auth(
                 existing = await Users.get_user_by_email(email, db=db)
                 if existing:
                     await limit_account(existing.id, 'password')
+            # Also needed after binding as the user: the search can match someone else's entry.
             connection_user = Connection(
                 server,
                 user_dn,
@@ -599,6 +619,10 @@ async def ldap_auth(
                 raise HTTPException(400, 'Authentication failed.')
 
             user = await Users.get_user_by_email(email, db=db)
+            if expected_user_id is not None:
+                if not user or user.id != expected_user_id:
+                    raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
+                return user
             if not user:
                 try:
                     # Insert with default role first to avoid TOCTOU race on
@@ -616,7 +640,7 @@ async def ldap_auth(
 
                     # Atomically check if this is the only user *after* the
                     # insert.  Only the single user present should become admin.
-                    if await Users.get_num_users(db=db) == 1:
+                    if await Users.get_num_users(db=db, include_archived=True) == 1:
                         await Users.update_user_role_by_id(user.id, 'admin', db=db)
                         user = await Users.get_user_by_id(user.id, db=db)
 
@@ -644,6 +668,8 @@ async def ldap_auth(
             user = await Auths.authenticate_user_by_email(email, db=db)
 
             if user:
+                if user.archived_at:
+                    raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
                 if ENABLE_LDAP_GROUP_MANAGEMENT and user_groups:
                     try:
                         if ENABLE_LDAP_GROUP_CREATION:
@@ -653,7 +679,7 @@ async def ldap_auth(
                     except Exception as e:
                         log.error(f'Failed to sync groups for user {user.id}: {e}')
 
-                return await create_signin_response(request, user, db, response, set_cookie=True, source='ldap')
+                return user
             else:
                 raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
         else:
@@ -665,10 +691,99 @@ async def ldap_auth(
         raise HTTPException(400, detail='LDAP authentication failed.')
 
 
+class ReauthenticateForm(BaseModel):
+    username: str = ''
+    password: SecretStr = SecretStr('')
+    authenticator_token: SecretStr = SecretStr('')
+
+
+@router.post('/reauth/options')
+async def confirmation_options(request: Request, user=Depends(get_human_user)):
+    await require_same_origin(request)
+    options = await verification_methods(request, user)
+    if options['providers']:
+        request.session['reauth_start'] = {
+            'providers': options['providers'],
+            'sid': request.state.claims['sid'],
+            'user': user.id,
+            'time': int(time.time()),
+        }
+    return options
+
+
+async def verification_methods(request, user):
+    from open_webui.utils.mfa import get_auth, is_mfa_required
+
+    method = request.state.claims.get('auth_method')
+    config = await get_mfa_config()
+    auth = await get_auth(user.id)
+    factor = bool(config.ENABLE_MFA and auth.mfa and auth.mfa.secret and not auth.mfa.reset_required)
+    # A trusted header or silent SSO redirect is not an interactive proof.
+    providers = (
+        [name for name in ('oidc', 'google', 'microsoft') if name in OAUTH_PROVIDERS and name in (user.oauth or {})]
+        if method == 'oauth' and not is_mfa_required(method, config)
+        else []
+    )
+    return {
+        'password': method in ('password', 'ldap') and ENABLE_PASSWORD_AUTH,
+        'ldap': method == 'ldap',
+        'factor': is_mfa_required(method, config) or (factor and method in ('oauth', 'trusted_header')),
+        'providers': providers,
+    }
+
+
+@router.get('/reauth')
+async def reauthentication_status(request: Request, user=Depends(get_human_user)):
+    await require_recent_auth(request)
+    return {'verified': True}
+
+
+@router.post('/reauth')
+async def reauthenticate(
+    request: Request,
+    form: ReauthenticateForm,
+    user=Depends(get_human_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    from open_webui.utils import mfa
+
+    await require_same_origin(request)
+    options = await verification_methods(request, user)
+    claims = request.state.claims
+
+    if not options['password'] and not options['factor']:
+        raise HTTPException(403, 'No verification method available. Sign in again.')
+    if options['password']:
+        password = form.password.get_secret_value()
+        if options['ldap']:
+            await authenticate_ldap(
+                request, LdapForm(user=form.username, password=password), db, expected_user_id=user.id
+            )
+        else:
+            if await signin_rate_limiter.is_limited(request.app.state.redis, user.email.lower()):
+                raise HTTPException(429, detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED)
+            auth = await mfa.get_auth(user.id)
+            if options['factor']:
+                auth = await mfa.limit_account(
+                    user.id, 'password', expected_stamp=claims.get('session_stamp'), check_stamp=True
+                )
+            if not password or not await verify_password(password, auth.password):
+                raise HTTPException(400, detail=ERROR_MESSAGES.INCORRECT_PASSWORD)
+    if options['factor']:
+        auth = await mfa.limit_account(user.id, 'factor', expected_stamp=claims.get('session_stamp'), check_stamp=True)
+        state = auth.mfa.model_copy(deep=True)
+        if not state.secret or state.reset_required:
+            raise HTTPException(403, 'Sign in again to verify your authenticator.')
+        mfa.consume_factor(state, form.authenticator_token.get_secret_value(), False)
+        await mfa.save_mfa(auth, state)
+    request.session['recent_auth'] = {'sid': claims['sid'], 'time': int(time.time())}
+    return {'verified': True}
+
+
 # Sign In
 
 
-@router.post('/signin', response_model=SigninResult)
+@router.post('/signin', response_model=SigninResult, dependencies=[Depends(require_login_method)])
 async def signin(
     request: Request,
     response: Response,
@@ -715,6 +830,8 @@ async def signin(
 
         user = await Auths.authenticate_user_by_email(email, db=db)
         if user:
+            if user.archived_at:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
             if WEBUI_AUTH_TRUSTED_GROUPS_HEADER:
                 group_names = request.headers.get(WEBUI_AUTH_TRUSTED_GROUPS_HEADER, '').split(',')
                 group_names = [name.strip() for name in group_names if name.strip()]
@@ -772,7 +889,20 @@ async def signin(
             )
             user, auth = authenticated if authenticated else (None, None)
     else:
-        if await signin_rate_limiter.is_limited(request.app.state.redis, form_data.email.lower()):
+        # Repeated wrong passwords from elsewhere must not lock out browsers that already signed in
+        device_claims = decode_token(request.cookies.get('device_cookie', '')) or {}
+        device_auth = (
+            await Auths.get_auth_by_id(device_claims['id'], db=db)
+            if device_claims.get('typ') == 'device_cookie'
+            else None
+        )
+        is_known_device = (
+            device_auth is not None
+            and device_auth.email == form_data.email.lower()
+            and device_auth.session_stamp == device_claims.get('session_stamp')
+        )
+        rate_limit_key = 'device_cookie:' + device_claims['jti'] if is_known_device else form_data.email.lower()
+        if await signin_rate_limiter.is_limited(request.app.state.redis, rate_limit_key):
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=ERROR_MESSAGES.RATE_LIMIT_EXCEEDED,
@@ -781,7 +911,7 @@ async def signin(
         if (await get_mfa_config()).ENABLE_MFA:
             existing = await Users.get_user_by_email(form_data.email.lower(), db=db)
             if existing:
-                await limit_account(existing.id, 'password')
+                await limit_account(existing.id, rate_limit_key if is_known_device else 'password')
 
         authenticated = await Auths.authenticate_user(
             form_data.email.lower(),
@@ -791,7 +921,7 @@ async def signin(
         user, auth = authenticated if authenticated else (None, None)
 
     if user:
-        return await create_signin_response(request, user, db, response, set_cookie=True, source=auth_source, auth=auth)
+        return await create_signin_response(request, user, db, response, source=auth_source, auth=auth)
     else:
         raise HTTPException(400, detail=ERROR_MESSAGES.INVALID_CRED)
 
@@ -834,7 +964,7 @@ async def signup_handler(
 
     # Atomically check if this is the only user *after* the insert.
     # Only the single user present at this point should become admin.
-    if await Users.get_num_users(db=db) == 1:
+    if await Users.get_num_users(db=db, include_archived=True) == 1:
         await Users.update_user_role_by_id(user.id, 'admin', db=db)
         user = await Users.get_user_by_id(user.id, db=db)
         await Config.upsert({'ui.enable_signup': False})
@@ -857,7 +987,7 @@ async def signup_handler(
     return user
 
 
-@router.post('/signup', response_model=SigninResult)
+@router.post('/signup', response_model=SigninResult, dependencies=[Depends(require_login_method)])
 async def signup(
     request: Request,
     response: Response,
@@ -899,13 +1029,13 @@ async def signup(
         )
         await publish_event(
             request,
-            EVENTS.AUTH_SIGNUP,
+            EVENTS.AUTH_SIGNED_UP,
             actor=user,
             subject_id=user.id,
             subject_type='user',
             data={'email': user.email},
         )
-        return await create_signin_response(request, user, db, response, set_cookie=True, source='password')
+        return await create_signin_response(request, user, db, response, source='password')
     except HTTPException:
         raise
     except Exception as err:
@@ -925,34 +1055,37 @@ async def signout(request: Request, response: Response, db: AsyncSession = Depen
     if token is None:
         token = request.cookies.get('token')
 
+    data = decode_token(token) if token else None
+    refresh_cookie = request.cookies.get(REFRESH_COOKIE)
+    if refresh_cookie:
+        await require_same_origin(request)
+        # Logout must still revoke the session after its short-lived access token expires.
+        refresh_claims = decode_token(refresh_cookie)
+        if refresh_claims and refresh_claims.get('typ') == 'refresh' and refresh_claims.get('sid'):
+            if not data or not data.get('sid') or data['sid'] == refresh_claims['sid']:
+                data = refresh_claims
+
     oauth_session_id = request.cookies.get('oauth_session_id')
     session = await OAuthSessions.get_session_by_id(oauth_session_id, db=db) if oauth_session_id else None
 
-    if token:
-        actor = None
-        data = decode_token(token)
-        if data and data.get('id'):
-            actor = await Users.get_user_by_id(data['id'], db=db)
-        if data and data.get('typ', 'session') == 'session' and data.get('sid') and data.get('id'):
-            from open_webui.models.auth_sessions import AuthSessions
-
-            await AuthSessions.revoke(data['sid'], data['id'])
-        if session and data and session.user_id == data.get('id'):
+    if data and data.get('typ', 'session') in {'session', 'refresh'} and data.get('id') and data.get('sid'):
+        actor = await Users.get_user_by_id(data['id'], db=db)
+        await revoke_session(data['sid'], data['id'])
+        if session and session.user_id == data['id']:
             sessions = await OAuthSessions.get_sessions_by_user_id(session.user_id, db=db)
             # Keep the only session for this provider: automations and API key calls use it
             if any(other.provider == session.provider and other.id != session.id for other in sessions):
                 await OAuthSessions.delete_session_by_id(session.id, db=db)
-        await invalidate_token(request, token)
         await publish_event(
             request,
-            EVENTS.AUTH_LOGOUT,
+            EVENTS.AUTH_LOGGED_OUT,
             actor=actor,
             subject_id=actor.id if actor else None,
             subject_type='user' if actor else None,
             **({'source': 'oauth', 'data': {'auth_method': 'oauth', 'provider': session.provider}} if session else {}),
         )
 
-    response.delete_cookie('token')
+    clear_browser_cookies(response)
     try:
         request.session.clear()
     except Exception:
@@ -1109,15 +1242,15 @@ async def add_user(
                 data={'role': user.role},
             )
 
-            expires_delta = parse_duration(await Config.get('auth.jwt_expiry'))
-            if (await get_mfa_config()).ENABLE_MFA:
+            if not ENABLE_BEARER_SESSIONS or is_browser_request(request) or (await get_mfa_config()).ENABLE_MFA:
                 return user.model_dump()
             auth = await Auths.get_auth_by_id(user.id, db=db)
-            token = create_token(
-                data={'id': user.id, 'typ': 'session', 'session_stamp': auth.session_stamp}, expires_delta=expires_delta
+            # The administrator receives only a short-lived access credential.
+            result = await start_session(
+                user.id, {'session_stamp': auth.session_stamp}, name='Admin-created session', browser=True
             )
             return {
-                'token': token,
+                'token': result['token'],
                 'token_type': 'Bearer',
                 'id': user.id,
                 'email': user.email,
@@ -1144,8 +1277,6 @@ async def get_admin_details(
     if await Config.get('auth.admin.show'):
         admin_email = await Config.get('auth.admin.email')
         admin_name = None
-
-        log.info('Admin details - Email: %s, Name: %s', admin_email, admin_name)
 
         if admin_email:
             admin = await Users.get_user_by_email(admin_email, db=db)
@@ -1186,7 +1317,9 @@ class AdminConfig(MfaConfigForm):
     DEFAULT_GROUP_ID: str
     DEFAULT_INTERFACE_SETTINGS: dict | None = None
     I18N: dict[str, dict[str, StrictStr]] | None = None
-    JWT_EXPIRES_IN: str
+    ENABLE_REAUTHENTICATION: bool = ENABLE_REAUTHENTICATION
+    REAUTHENTICATION_MAX_AGE: str = REAUTHENTICATION_MAX_AGE
+    BROWSER_SESSION_MAX_AGE: str = Field(validation_alias=AliasChoices('BROWSER_SESSION_MAX_AGE', 'JWT_EXPIRES_IN'))
     ENABLE_COMMUNITY_SHARING: bool
     ENABLE_MESSAGE_RATING: bool
     ENABLE_FOLDERS: bool
@@ -1194,15 +1327,24 @@ class AdminConfig(MfaConfigForm):
     AUTOMATION_MAX_COUNT: int | str | None = None
     AUTOMATION_MIN_INTERVAL: int | str | None = None
     AUTOMATION_MAX_CONCURRENT: int | None = Field(default=None, gt=0)
+    AUTOMATION_CODE_TIMEOUT: int | None = Field(default=None, gt=0)
     ENABLE_AUTOMATIONS: bool
     ENABLE_AUTOMATION_WEBHOOKS: bool = True
     ENABLE_CHANNELS: bool
+    ENABLE_TEAMS: bool = False
+    ENABLE_TASKS: bool = False
+    ENABLE_CANVAS: bool = True
+    ENABLE_ARTIFACTS: bool = True
     ENABLE_COMMENTS: bool = False
     ENABLE_NOTIFICATIONS: bool = True
     ENABLE_ENCRYPTED_CHANNELS: bool = False
     ENABLE_APPS: bool = False
+    ENABLE_TETHER: bool = True
     CHANNEL_MODEL_RESPONSE_MODE: str = 'thread'
     ENABLE_CALENDAR: bool
+    ENABLE_CALENDAR_SUBSCRIPTIONS: bool = True
+    ENABLE_CALENDAR_PUBLISHING: bool = True
+    ENABLE_CALENDAR_CALDAV: bool = True
     ENABLE_MEMORIES: bool
     ENABLE_MEMORY_SYSTEM_CONTEXT: bool
     ENABLE_SKILL_LAZY_LOADING: bool = False
@@ -1210,12 +1352,20 @@ class AdminConfig(MfaConfigForm):
     SKILL_PREVIEW_MAX_CHARS: int | None = Field(default=None, gt=0, strict=True)
     VIEW_CHAT_MAX_CHARS: int | None = Field(default=None, gt=0, strict=True)
     TOOL_OUTPUT_MAX_CHARS: int | None = Field(default=None, gt=0, strict=True)
+    ENABLE_TOOL_SANDBOX: bool = False
+    TOOL_SANDBOX_ENGINE: str = 'monty'
     ENABLE_NOTES: bool
     ENABLE_USER_WEBHOOKS: bool
     ENABLE_USER_STATUS: bool
     PENDING_USER_OVERLAY_TITLE: str | None = None
     PENDING_USER_OVERLAY_CONTENT: str | None = None
     RESPONSE_WATERMARK: str | None = None
+
+    @field_validator('AUTOMATION_MAX_CONCURRENT', mode='before')
+    @classmethod
+    def empty_is_unset(cls, value):
+        # Older saves stored no limit as '', which the settings page sends back unchanged.
+        return None if value == '' else value
 
     @field_validator('I18N')
     @classmethod
@@ -1244,9 +1394,32 @@ class AdminConfig(MfaConfigForm):
         return cleaned
 
 
+async def validate_browser_session_max_age(value: str) -> None:
+    if not re.fullmatch(r'-1|0|\d+(?:\.\d+)?(?:ms|s|m|h|d|w)', value):
+        raise HTTPException(422, 'Enter a browser session duration such as 30m or 4w. Use -1 or 0 for SESSION_MAX_AGE.')
+    try:
+        await session_max_age_seconds(value)
+    except (ValueError, OverflowError):
+        raise HTTPException(422, 'Browser session max age must be a valid duration of at least 1 second.') from None
+
+
 @router.post('/admin/config')
 async def update_admin_config(request: Request, form_data: AdminConfig, user=Depends(get_admin_user)):
+    await validate_browser_session_max_age(form_data.BROWSER_SESSION_MAX_AGE)
     updates = config_updates(form_data.model_dump(), ADMIN_CONFIG_KEYS)
+    policy = await Config.get_many(ENABLE_REAUTHENTICATION_KEY, REAUTHENTICATION_MAX_AGE_KEY)
+    for field in ('ENABLE_REAUTHENTICATION', 'REAUTHENTICATION_MAX_AGE'):
+        key = ADMIN_CONFIG_KEYS[field]
+        if field not in form_data.model_fields_set or updates[key] == policy[key]:
+            updates.pop(key, None)
+    if REAUTHENTICATION_MAX_AGE_KEY in updates:
+        try:
+            reauthentication_seconds(form_data.REAUTHENTICATION_MAX_AGE)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+    if ENABLE_REAUTHENTICATION_KEY in updates or REAUTHENTICATION_MAX_AGE_KEY in updates:
+        # Enforce the current policy before an administrator can relax it.
+        await require_recent_auth(request)
     for field, key in MFA_CONFIG_KEYS.items():
         if field not in form_data.model_fields_set:
             updates.pop(key, None)
@@ -1260,6 +1433,8 @@ async def update_admin_config(request: Request, form_data: AdminConfig, user=Dep
         updates.pop('notifications.enable', None)
     if 'ENABLE_APPS' not in form_data.model_fields_set:
         updates.pop('apps.enable', None)
+    if 'ENABLE_TETHER' not in form_data.model_fields_set:
+        updates.pop('tether.enable', None)
     if 'I18N' not in form_data.model_fields_set:
         updates.pop('ui.i18n', None)
     if 'ENABLE_SKILL_LAZY_LOADING' not in form_data.model_fields_set:
@@ -1272,12 +1447,19 @@ async def update_admin_config(request: Request, form_data: AdminConfig, user=Dep
         updates.pop('chats.view_max_chars', None)
     if 'TOOL_OUTPUT_MAX_CHARS' not in form_data.model_fields_set:
         updates.pop('tools.output_max_chars', None)
+    if 'ENABLE_TOOL_SANDBOX' not in form_data.model_fields_set:
+        updates.pop('tools.sandbox.enable', None)
+    if 'TOOL_SANDBOX_ENGINE' not in form_data.model_fields_set or form_data.TOOL_SANDBOX_ENGINE not in ['monty']:
+        updates.pop('tools.sandbox.engine', None)
     updates['ui.default_interface_settings'] = form_data.DEFAULT_INTERFACE_SETTINGS or {}
     updates['folders.max_file_count'] = int(form_data.FOLDER_MAX_FILE_COUNT) if form_data.FOLDER_MAX_FILE_COUNT else ''
     updates['automations.max_count'] = int(form_data.AUTOMATION_MAX_COUNT) if form_data.AUTOMATION_MAX_COUNT else ''
     updates['automations.min_interval'] = (
         int(form_data.AUTOMATION_MIN_INTERVAL) if form_data.AUTOMATION_MIN_INTERVAL else ''
     )
+    # Code runs always need a limit, so an empty field keeps the current one.
+    if form_data.AUTOMATION_CODE_TIMEOUT is None:
+        updates.pop('automations.code_timeout', None)
     if 'AUTOMATION_MAX_CONCURRENT' not in form_data.model_fields_set:
         updates.pop('automations.max_concurrent', None)
 
@@ -1286,12 +1468,6 @@ async def update_admin_config(request: Request, form_data: AdminConfig, user=Dep
 
     if form_data.CHANNEL_MODEL_RESPONSE_MODE not in ['thread', 'channel']:
         updates.pop('channels.model_response_mode', None)
-
-    pattern = r'^(-1|0|(-?\d+(\.\d+)?)(ms|s|m|h|d|w))$'
-
-    # Check if the input string matches the pattern
-    if not re.match(pattern, form_data.JWT_EXPIRES_IN):
-        updates.pop('auth.jwt_expiry', None)
 
     changed = await update_mfa_config(request, updates)
     return {**(await get_config_values(ADMIN_CONFIG_KEYS)), 'sessions_revoked': changed}
@@ -1541,6 +1717,7 @@ async def generate_api_key(
 ):
     await _check_api_key_permission(request, user, db)
 
+    await require_recent_auth(request)
     api_key = create_api_key()
     try:
         success = await Users.update_user_api_key_by_id(user.id, api_key, db=db)
@@ -1585,7 +1762,7 @@ async def get_api_key(
     request: Request, user=Depends(get_verified_human_user), db: AsyncSession = Depends(get_async_session)
 ):
     await _check_api_key_permission(request, user, db)
-    api_key = await Users.get_user_api_key_by_id(user.id, db=db)
+    api_key = await Users.get_user_api_key_hint_by_id(user.id, db=db)
     if api_key:
         return {
             'api_key': api_key,
@@ -1715,7 +1892,9 @@ async def get_token_client_id(client, token: str) -> str | None:
         return None
 
 
-@router.post('/oauth/{provider}/token/exchange', response_model=SigninResult)
+@router.post(
+    '/oauth/{provider}/token/exchange', response_model=SigninResult, dependencies=[Depends(require_login_method)]
+)
 async def token_exchange(
     request: Request,
     response: Response,
@@ -1829,9 +2008,15 @@ async def token_exchange(
     if not user and await Config.get('oauth.merge_accounts_by_email'):
         # Try to find by email if merge is enabled
         user = await Users.get_user_by_email(email, db=db)
-        if user:
+        if user and not user.archived_at:
             # Link the OAuth sub to this user
             user = await Users.update_user_oauth_by_id(user.id, provider, sub, db=db) or user
+
+    if user and user.archived_at:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
 
     if user:
         provider_oauth = (user.oauth or {}).get(provider) if isinstance(user.oauth, dict) else None
@@ -1871,4 +2056,5 @@ async def token_exchange(
             db=db,
         )
 
-    return await create_signin_response(request, user, db, source='oauth')
+    # Exchanging a provider access token does not prove interactive authentication.
+    return await create_signin_response(request, user, db, response=response, source='oauth', auth_time=0)

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { getContext } from 'svelte';
 
@@ -34,7 +35,7 @@
 	const loadWebhooks = async () => {
 		isLoading = true;
 		try {
-			webhooks = await getChannelWebhooks(localStorage.token, channel.id);
+			webhooks = await getChannelWebhooks(getAccessToken(), channel.id);
 		} catch {
 			webhooks = [];
 		}
@@ -44,7 +45,7 @@
 	const createHandler = async () => {
 		isSaving = true;
 		try {
-			const newWebhook = await createChannelWebhook(localStorage.token, channel.id, {
+			const newWebhook = await createChannelWebhook(getAccessToken(), channel.id, {
 				name: 'New Webhook'
 			});
 			if (newWebhook) {
@@ -61,7 +62,7 @@
 		isSaving = true;
 		try {
 			for (const [webhookId, changes] of Object.entries(pendingChanges)) {
-				await updateChannelWebhook(localStorage.token, channel.id, webhookId, changes);
+				await updateChannelWebhook(getAccessToken(), channel.id, webhookId, changes);
 			}
 			pendingChanges = {};
 			await loadWebhooks();
@@ -76,8 +77,9 @@
 		if (!selectedWebhookId) return;
 
 		try {
-			await deleteChannelWebhook(localStorage.token, channel.id, selectedWebhookId);
+			await deleteChannelWebhook(getAccessToken(), channel.id, selectedWebhookId);
 			webhooks = webhooks.filter((webhook) => webhook.id !== selectedWebhookId);
+			delete pendingChanges[selectedWebhookId];
 			toast.success($i18n.t('Deleted'));
 		} catch (error) {
 			toast.error(`${error}`);
@@ -100,7 +102,7 @@
 	<Modal ariaLabel={$i18n.t('Webhooks')} size="sm" bind:show>
 		<div>
 			<div class="flex justify-between dark:text-base-100 px-4 pt-3 mb-1">
-				<div class="flex w-full justify-between items-center mr-3">
+				<div class="flex w-full justify-between items-center me-3">
 					<div class="text-sm font-medium self-center flex gap-1.5 items-center">
 						<div>{$i18n.t('Webhooks')}</div>
 						<span class="text-sm text-base-500">{webhooks.length}</span>

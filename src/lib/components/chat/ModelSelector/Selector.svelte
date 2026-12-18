@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import Comments from '$lib/components/comments/Comments.svelte';
 	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
 	let comments: CommentsRequest | null = null;
@@ -97,12 +98,21 @@
 	const portal = (node: HTMLElement) => {
 		document.body.appendChild(node);
 		const panel = node.firstElementChild as HTMLElement;
-		const cleanup = autoUpdate(triggerElement!, node, () => {
+		const update = () => {
 			// Let flip measure the full list after content or viewport changes.
 			panel.style.maxHeight = '';
+			const rect = triggerElement!.getBoundingClientRect();
+			const pane = triggerElement!.closest('[data-panel-group]')?.getBoundingClientRect();
+			const height = node.offsetHeight + 2;
+			const side =
+				placement !== 'auto'
+					? placement
+					: pane && pane.bottom - rect.bottom < height && rect.top - pane.top >= height
+						? 'top'
+						: 'bottom';
 			computePosition(triggerElement!, node, {
 				strategy: 'fixed',
-				placement: `${placement === 'auto' ? 'bottom' : placement}-${align}`,
+				placement: `${side}-${align}`,
 				middleware: [
 					offset(2),
 					placement === 'auto' && flip({ padding: 8, crossAxis: false }),
@@ -119,7 +129,8 @@
 				node.style.left = `${x}px`;
 				node.style.top = `${y}px`;
 			});
-		});
+		};
+		const cleanup = autoUpdate(triggerElement!, node, update, { animationFrame: true });
 
 		return {
 			destroy() {
@@ -148,7 +159,7 @@
 			$settings?.highContrastMode &&
 			(document.activeElement === document.body || contentElement?.contains(document.activeElement))
 		) {
-			document.getElementById(`model-selector-${id}-button`)?.focus();
+			triggerElement?.focus();
 		}
 	};
 
@@ -167,7 +178,7 @@
 				window.setTimeout(focusSearchInput, delay);
 			}
 		} else {
-			document.getElementById(`model-selector-${id}-button`)?.blur();
+			triggerElement?.blur();
 		}
 	};
 
@@ -190,19 +201,20 @@
 		e.preventDefault();
 		e.stopPropagation();
 		show = false;
-		document.getElementById(`model-selector-${id}-button`)?.blur();
+		triggerElement?.blur();
 	};
 
 	const handleKeydown = (e: KeyboardEvent) => {
+		if (e.isComposing || e.keyCode === 229) return;
 		if (show && e.key === 'Escape') {
 			if ((e.target as HTMLElement).closest?.('.model-selector-child-menu')) return;
 			e.preventDefault();
 			e.stopPropagation();
 			show = false;
 			if ($settings?.highContrastMode) {
-				document.getElementById(`model-selector-${id}-button`)?.focus();
+				triggerElement?.focus();
 			} else {
-				document.getElementById(`model-selector-${id}-button`)?.blur();
+				triggerElement?.blur();
 			}
 		}
 	};
@@ -495,7 +507,7 @@
 			return;
 		}
 
-		const [res, controller] = await pullModel(localStorage.token, sanitizedModelTag, '0').catch(
+		const [res, controller] = await pullModel(getAccessToken(), sanitizedModelTag, '0').catch(
 			(error) => {
 				toast.error(`${error}`);
 				return null;
@@ -587,7 +599,7 @@
 					})
 				);
 
-				models.set(await getModels(localStorage.token));
+				models.set(await getModels(getAccessToken()));
 			} else {
 				toast.error($i18n.t('Download canceled'));
 			}
@@ -601,7 +613,7 @@
 	};
 
 	const setOllamaVersion = async () => {
-		ollamaVersion = await getOllamaVersion(localStorage.token).catch((error) => false);
+		ollamaVersion = await getOllamaVersion(getAccessToken()).catch((error) => false);
 	};
 
 	const downloadProviderModelHandler = async (connection) => {
@@ -636,7 +648,7 @@
 
 		try {
 			const res = await downloadProviderModel(
-				localStorage.token,
+				getAccessToken(),
 				connection.idx,
 				model,
 				controller.signal
@@ -660,7 +672,7 @@
 					if (controller.signal.aborted) break;
 
 					const status = await getProviderModelDownloadStatus(
-						localStorage.token,
+						getAccessToken(),
 						connection.idx,
 						jobId,
 						controller.signal
@@ -710,7 +722,7 @@
 						modelName: model
 					})
 				);
-				models.set(await getModels(localStorage.token));
+				models.set(await getModels(getAccessToken()));
 			}
 		} catch (error) {
 			if (!controller.signal.aborted) {
@@ -739,7 +751,7 @@
 			return;
 		}
 
-		const openaiConfig = await getOpenAIConfig(localStorage.token).catch(() => null);
+		const openaiConfig = await getOpenAIConfig(getAccessToken()).catch(() => null);
 		providerDownloadConnections = openaiConfig?.ENABLE_OPENAI_API
 			? (openaiConfig.OPENAI_API_BASE_URLS ?? [])
 					.map((url: string, idx: number) => {
@@ -786,13 +798,13 @@
 	};
 
 	const unloadModelHandler = async (model: string) => {
-		const res = await unloadModel(localStorage.token, model).catch((error) => {
+		const res = await unloadModel(getAccessToken(), model).catch((error) => {
 			toast.error($i18n.t('Error unloading model: {{error}}', { error }));
 		});
 
 		if (res) {
 			toast.success($i18n.t('Model unloaded successfully'));
-			models.set(await getModels(localStorage.token));
+			models.set(await getModels(getAccessToken()));
 		}
 	};
 
@@ -813,14 +825,14 @@
 
 		if (model?.info?.base_model_id) {
 			// Workspace model: only delete the workspace model record, not the underlying base model
-			const res = await deleteModelById(localStorage.token, model.id).catch((error) => {
+			const res = await deleteModelById(getAccessToken(), model.id).catch((error) => {
 				toast.error($i18n.t('Error deleting model: {{error}}', { error }));
 				return null;
 			});
 			success = !!res;
 		} else {
 			// Base Ollama model: delete from Ollama directly
-			const res = await deleteModel(localStorage.token, model.id).catch((error) => {
+			const res = await deleteModel(getAccessToken(), model.id).catch((error) => {
 				toast.error($i18n.t('Error deleting model: {{error}}', { error }));
 				return null;
 			});
@@ -837,7 +849,7 @@
 				value = '';
 			}
 
-			models.set(await getModels(localStorage.token));
+			models.set(await getModels(getAccessToken()));
 		}
 
 		deleteModelTarget = null;
@@ -908,16 +920,16 @@
 		on:click={toggleOpen}
 	>
 		<div
-			class="flex w-full min-w-0 text-left px-0.5 bg-transparent {triggerClassName} justify-between {($settings?.highContrastMode ??
+			class="flex w-full min-w-0 text-start px-0.5 bg-transparent {triggerClassName} justify-between {($settings?.highContrastMode ??
 			false)
 				? 'dark:placeholder-base-100 placeholder-base-800'
 				: 'placeholder-base-400'}"
 			on:mouseenter={async () => {
-				models.set(await getModels(localStorage.token));
+				models.set(await getModels(getAccessToken()));
 			}}
 		>
 			<span class="min-w-0 flex-1 truncate">{triggerLabel}</span>
-			<ChevronDown className="ml-1 size-2.5 shrink-0 self-center" strokeWidth="2.5" />
+			<ChevronDown className="ms-1 size-2.5 shrink-0 self-center" strokeWidth="2.5" />
 		</div>
 	</button>
 
@@ -934,7 +946,7 @@
 			>
 				<slot>
 					{#if searchEnabled}
-						<div class="my-0.5 flex ml-2 mr-0.5 h-[1.6875rem] shrink-0 items-center gap-2">
+						<div class="my-0.5 flex ms-2 me-0.5 h-[1.6875rem] shrink-0 items-center gap-2">
 							<Search className=" size-3.5 shrink-0" strokeWidth="2" />
 
 							<input
@@ -954,6 +966,7 @@
 									? `model-option-${selectedModelIdx}`
 									: undefined}
 								on:keydown={(e) => {
+									if (e.isComposing || e.keyCode === 229) return;
 									if (e.code === 'Enter') {
 										if (selectedModelIdx >= filteredItems.length) {
 											const target = downloadTargets[selectedModelIdx - filteredItems.length];
@@ -1005,7 +1018,9 @@
 										<Tooltip content={$i18n.t('Compare')}>
 											<button
 												type="button"
-												class="focus-ring flex size-[1.375rem] shrink-0 items-center justify-center rounded-lg transition-colors duration-100 {compareEnabled
+												class="focus-ring flex {($settings?.highContrastMode ?? false)
+													? 'size-6'
+													: 'size-[1.375rem]'} shrink-0 items-center justify-center rounded-lg transition-colors duration-100 {compareEnabled
 													? ($settings?.highContrastMode ?? false)
 														? 'bg-base-200 text-base-900 hover:bg-base-200 dark:bg-base-800 dark:text-base-100 dark:hover:bg-base-800'
 														: 'bg-base-50 text-base-700 hover:bg-base-50 dark:bg-base-800/60 dark:text-base-200 dark:hover:bg-base-800/60'
@@ -1046,7 +1061,9 @@
 										<Tooltip content={$i18n.t('Settings')}>
 											<button
 												type="button"
-												class="focus-ring flex h-[1.375rem] w-5 shrink-0 items-center justify-center rounded-lg transition-colors duration-100 {($settings?.highContrastMode ??
+												class="focus-ring flex {($settings?.highContrastMode ?? false)
+													? 'size-6'
+													: 'h-[1.375rem] w-5'} shrink-0 items-center justify-center rounded-lg transition-colors duration-100 {($settings?.highContrastMode ??
 												false)
 													? 'text-base-700 hover:bg-base-200 hover:text-base-900 dark:text-base-300 dark:hover:bg-base-800 dark:hover:text-base-100'
 													: 'text-base-500 hover:bg-base-50/40 hover:text-base-900 dark:text-base-400 dark:hover:bg-base-800/40 dark:hover:text-base-100'}"
@@ -1163,7 +1180,7 @@
 										role="option"
 										aria-selected={selectedModelIdx === filteredItems.length + targetIndex}
 										data-arrow-selected={selectedModelIdx === filteredItems.length + targetIndex}
-										class="flex h-8 w-full select-none items-center gap-2 rounded-xl px-2 text-left text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100 {selectedModelIdx ===
+										class="flex h-8 w-full select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100 {selectedModelIdx ===
 										filteredItems.length + targetIndex
 											? ($settings?.highContrastMode ?? false)
 												? 'bg-base-200 dark:bg-base-800'
@@ -1216,7 +1233,7 @@
 										role="option"
 										aria-selected={selectedModelIdx === filteredItems.length + targetIndex}
 										data-arrow-selected={selectedModelIdx === filteredItems.length + targetIndex}
-										class="focus-ring flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-xl px-2 text-left text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100 {($settings?.highContrastMode ??
+										class="focus-ring flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100 {($settings?.highContrastMode ??
 										false)
 											? 'hover:bg-base-200 dark:hover:bg-base-800'
 											: 'hover:bg-base-50/40 dark:hover:bg-base-800/40'} {selectedModelIdx ===
@@ -1253,7 +1270,7 @@
 								placement="top-start"
 							>
 								<div
-									class="flex h-8 w-full select-none items-center gap-2 rounded-xl px-2 text-left text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100"
+									class="flex h-8 w-full select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100"
 								>
 									<Spinner className="size-3 shrink-0 text-base-400 dark:text-base-500" />
 									<div class="min-w-0 flex-1 truncate">

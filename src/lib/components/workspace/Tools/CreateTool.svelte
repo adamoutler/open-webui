@@ -1,9 +1,10 @@
 <script>
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext } from '$lib/utils/page';
 	const { goto } = getPageContext();
 
 	import { createNewTool, getTools } from '$lib/apis/tools';
-	import ToolkitEditor from '$lib/components/workspace/Tools/ToolkitEditor.svelte';
+	import ToolEditor from '$lib/components/workspace/Tools/ToolEditor.svelte';
 	import { COMMUNITY_ORIGINS, WEBUI_VERSION } from '$lib/constants';
 	import { tools } from '$lib/stores';
 	import { compareVersion, extractFrontmatter } from '$lib/utils';
@@ -37,7 +38,7 @@
 			return;
 		}
 
-		const res = await createNewTool(localStorage.token, {
+		const res = await createNewTool(getAccessToken(), {
 			id: data.id,
 			name: data.name,
 			meta: data.meta,
@@ -51,7 +52,7 @@
 
 		if (res) {
 			toast.success($i18n.t('Tool created successfully'));
-			tools.set(await getTools(localStorage.token));
+			tools.set(await getTools(getAccessToken()));
 
 			await goto('/workspace/tools');
 		}
@@ -88,7 +89,7 @@
 {#if mounted}
 	{#key tool?.content}
 		<div class="h-full min-w-0 overflow-x-hidden">
-			<ToolkitEditor
+			<ToolEditor
 				id={tool?.id ?? ''}
 				name={tool?.name ?? ''}
 				meta={tool?.meta ?? { description: '' }}

@@ -1,9 +1,10 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { toast } from 'svelte-sonner';
 	import { onMount, getContext, tick, onDestroy } from 'svelte';
 	const i18n = getContext('i18n');
 
-	import { channels, mobile, showSidebar, user } from '$lib/stores';
+	import { channels, mobile, settings, showSidebar, user } from '$lib/stores';
 	import { getUserActiveStatusById } from '$lib/apis/users';
 	import { updateChannelById, updateChannelMemberActiveStatusById } from '$lib/apis/channels';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
@@ -51,29 +52,31 @@
 		}).format(count);
 </script>
 
-<ChannelModal
-	bind:show={showEditChannelModal}
-	{channel}
-	edit={true}
-	{onUpdate}
-	onSubmit={async (payload: any) => {
-		const { name, is_private, group_ids, user_ids } = payload ?? {};
-		const res = await updateChannelById(localStorage.token, channel.id, {
-			name,
-			is_private,
-			group_ids,
-			user_ids
-		}).catch((error) => {
-			toast.error(error.message);
-		});
+{#if showEditChannelModal}
+	<ChannelModal
+		bind:show={showEditChannelModal}
+		{channel}
+		edit={true}
+		{onUpdate}
+		onSubmit={async (payload: any) => {
+			const { name, is_private, group_ids, user_ids } = payload ?? {};
+			const res = await updateChannelById(getAccessToken(), channel.id, {
+				name,
+				is_private,
+				group_ids,
+				user_ids
+			}).catch((error) => {
+				toast.error(`${error}`);
+			});
 
-		if (res) {
-			toast.success($i18n.t('Channel updated successfully'));
-		}
+			if (res) {
+				toast.success($i18n.t('Channel updated successfully'));
+			}
 
-		onUpdate();
-	}}
-/>
+			onUpdate();
+		}}
+	/>
+{/if}
 
 <div
 	id="sidebar-channel-item"
@@ -88,10 +91,16 @@
 >
 	{#if channel?.type === 'dm' && channel?.users}
 		{@const channelMembers = channel.users.filter((u) => u.id !== $user?.id)}
-		<div class="self-center mr-1">
-			<div class="flex ml-[0.0625rem] mr-0.5 relative">
+		<div class="self-center me-1">
+			<div class="flex ms-[0.0625rem] me-0.5 relative">
 				{#each channelMembers.slice(0, 2) as u, index}
-					<div class={index === 1 ? '-ml-2.5' : ''}>
+					<div
+						class={index === 1
+							? ($settings?.highContrastMode ?? false)
+								? 'ms-0.5'
+								: '-ms-2.5'
+							: ''}
+					>
 						<ProfilePreview user={u} onClick={() => itemElement?.querySelector('a')?.click()}>
 							<img
 								src={`${WEBUI_API_BASE_URL}/users/${u.id}/profile/image`}
@@ -103,11 +112,11 @@
 				{/each}
 
 				{#if channelMembers.length === 1}
-					<div class="absolute bottom-0 right-0 pointer-events-none">
+					<div class="absolute bottom-0 end-0 pointer-events-none">
 						<span class="relative flex size-2">
 							{#if channelMembers[0]?.is_active}
 								<span
-									class="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-400 opacity-75"
+									class="absolute inline-flex h-full w-full motion-safe:animate-ping rounded-full bg-green-400 opacity-75"
 								></span>
 							{/if}
 							<span
@@ -150,10 +159,10 @@
 		<div class="flex min-w-0 flex-1 items-center gap-1">
 			{#if channel?.type === 'dm'}
 				{#if !channel?.users}
-					<UserIcon className="size-4 ml-1 mr-0.5" strokeWidth="1.5" />
+					<UserIcon className="size-4 ms-1 me-0.5" strokeWidth="1.5" />
 				{/if}
 			{:else}
-				<div class="size-4 shrink-0 justify-center flex items-center ml-1">
+				<div class="size-4 shrink-0 justify-center flex items-center ms-1">
 					{#if isPublicChannel(channel)}
 						<HashtagIcon className="size-3" strokeWidth="1.8" />
 					{:else}
@@ -162,7 +171,7 @@
 				</div>
 			{/if}
 
-			<div class="text-left self-center min-w-0 flex-1 pr-1 flex items-center gap-1.5">
+			<div class="text-start self-center min-w-0 flex-1 pe-1 flex items-center gap-1.5">
 				{#if channel?.name}
 					<span class="min-w-0 truncate">
 						{channel.name}
@@ -210,7 +219,7 @@
 		</div>
 	</a>
 
-	<div class="ml-0.5 mr-1 self-center shrink-0">
+	<div class="ms-0.5 me-1 self-center shrink-0">
 		<ChannelMenu
 			{channel}
 			sidebar
@@ -222,7 +231,7 @@
 			onHide={channel.type === 'dm'
 				? async () => {
 						try {
-							await updateChannelMemberActiveStatusById(localStorage.token, channel.id, false);
+							await updateChannelMemberActiveStatusById(getAccessToken(), channel.id, false);
 							channels.update((items) => items.filter((item) => item.id !== channel.id));
 						} catch (error) {
 							toast.error(`${error}`);

@@ -23,8 +23,15 @@
 	export let initialContent = '';
 	export let submitLabel = 'Comment';
 	export let onSubmitted: () => void = () => {};
+	// The editor loads after the composer shows, so an early focus waits for it.
+	let focusRequested = false;
 	export function focus() {
-		editor?.commands.focus();
+		if ($mobile) return;
+		focusRequested = true;
+	}
+	$: if (editor && focusRequested) {
+		focusRequested = false;
+		editor.commands.focus();
 	}
 	export let onSubmit: (content: string, tempId: string) => Promise<void>;
 	export let onCancel: (() => void) | null = null;
@@ -91,6 +98,13 @@
 			drafts.delete(draftKey);
 			tempId = uuidv4();
 			editor?.commands.clearContent();
+			if (
+				$mobile &&
+				document.activeElement instanceof HTMLElement &&
+				root?.contains(document.activeElement)
+			) {
+				document.activeElement.blur();
+			}
 			onSubmitted();
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);
@@ -121,7 +135,7 @@
 				? 'rtl'
 				: $settings?.chatDirection === 'LTR'
 					? 'ltr'
-					: 'auto'}
+					: undefined}
 			class="relative {embedded
 				? ''
 				: `rounded-2xl border border-base-100/50 dark:border-base-850/50 hover:border-base-200/70 focus-within:border-base-100/70 hover:dark:border-base-800/70 focus-within:dark:border-base-800/70 transition bg-base-0/5 dark:bg-base-500/5 ps-3 pb-2.5 ${contextLabel || quote ? 'pt-1' : 'pt-2.5'}`} {($settings?.highContrastMode ??
@@ -130,7 +144,7 @@
 				: ''}"
 		>
 			{#if contextLabel || quote}
-				<div class="pb-2 {embedded ? '' : 'pe-3'} text-left w-full flex flex-col">
+				<div class="pb-2 {embedded ? '' : 'pe-3'} text-start w-full flex flex-col">
 					{#if contextLabel || onClearContext}
 						<div
 							class="flex items-center justify-between gap-2 text-xs text-base-500 dark:text-base-400"
@@ -146,7 +160,7 @@
 					{#if quote}<div
 							class="{embedded
 								? ''
-								: 'mb-1 mt-1'} border-l-2 border-base-200 dark:border-base-700 ps-2 text-xs text-base-500 break-words"
+								: 'mb-1 mt-1'} border-s-2 border-base-200 dark:border-base-700 ps-2 text-xs text-base-500 break-words"
 							title={quote}
 						>
 							{middleTruncate(quote)}

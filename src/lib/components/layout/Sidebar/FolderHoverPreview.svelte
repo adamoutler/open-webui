@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, onMount } from 'svelte';
 	import { LinkPreview } from 'bits-ui';
 	import {
@@ -9,6 +10,7 @@
 		type FolderDetails
 	} from '$lib/stores/folderStates';
 	import { machines, models } from '$lib/stores';
+	import { modelNameFromId } from '$lib/utils/machines';
 	import Emoji from '$lib/components/common/Emoji.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import FolderIcon from '$lib/components/icons/Folder.svelte';
@@ -32,7 +34,7 @@
 	$: total = $folderStates[folder.id]?.chatPages[folderChatPageKey()]?.total ?? null;
 
 	$: modelNames = (details?.data?.model_ids ?? []).map(
-		(id) => ($models ?? []).find((model) => model.id === id)?.name ?? id
+		(id) => ($models ?? []).find((model) => model.id === id)?.name ?? modelNameFromId(id)
 	);
 	$: files = details?.data?.files ?? [];
 	$: machineName = folder.machine_id
@@ -41,8 +43,8 @@
 
 	onMount(async () => {
 		await Promise.all([
-			loadFolderDetails(localStorage.token, folder.id).catch(() => null),
-			loadFolderChatPage(localStorage.token, folder.id).catch(() => null)
+			loadFolderDetails(getAccessToken(), folder.id).catch(() => null),
+			loadFolderChatPage(getAccessToken(), folder.id).catch(() => null)
 		]);
 		loading = false;
 	});
@@ -51,7 +53,7 @@
 <LinkPreview.Portal>
 	<LinkPreview.Content
 		class="z-[9999] hidden w-[20rem] max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-1.5rem)] overflow-y-auto rounded-2xl bg-base-0 text-[0.8125rem] font-normal text-base-900 shadow-[0_16px_40px_-28px_rgba(0,0,0,0.55)] ring-1 ring-base-1000/5 md:block dark:bg-base-850 dark:text-base-100 dark:ring-base-0/10"
-		side="right"
+		side={document.documentElement.dir === 'rtl' ? 'left' : 'right'}
 		align="start"
 		sideOffset={12}
 	>

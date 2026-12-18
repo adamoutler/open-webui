@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import fileSaver from 'file-saver';
 	const { saveAs } = fileSaver;
 
@@ -21,14 +22,14 @@
 		'text-xs text-base-500 transition-colors hover:text-base-900 dark:text-base-500 dark:hover:text-base-0';
 
 	const exportAllUserChats = async () => {
-		let blob = new Blob([JSON.stringify(await getAllUserChats(localStorage.token))], {
+		let blob = new Blob([JSON.stringify(await getAllUserChats(getAccessToken()))], {
 			type: 'application/json'
 		});
 		saveAs(blob, `all-chats-export-${Date.now()}.json`);
 	};
 
 	const exportUsers = async () => {
-		const users = await getAllUsers(localStorage.token);
+		const users = await getAllUsers(getAccessToken());
 
 		const headers = ['id', 'name', 'email', 'role'];
 
@@ -52,11 +53,7 @@
 </script>
 
 <div class="flex flex-col h-full justify-between text-sm">
-	<h2 class="text-sm font-medium text-base-900 dark:text-base-0 mb-4">
-		{$i18n.t('settings.admin.db.title')}
-	</h2>
-
-	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pr-1.5">
+	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pe-1.5">
 		<input
 			id="config-json-input"
 			bind:this={configImportInputElement}
@@ -68,7 +65,7 @@
 				const reader = new FileReader();
 
 				reader.onload = async (e) => {
-					const res = await importConfig(localStorage.token, JSON.parse(e.target.result)).catch(
+					const res = await importConfig(getAccessToken(), JSON.parse(e.target.result)).catch(
 						(error) => {
 							toast.error(`${error}`);
 						}
@@ -111,7 +108,7 @@
 					id={`${labelId}-control`}
 					class={actionButtonClass}
 					on:click={async () => {
-						const config = await exportConfig(localStorage.token);
+						const config = await exportConfig(getAccessToken());
 						const blob = new Blob([JSON.stringify(config)], {
 							type: 'application/json'
 						});
@@ -135,7 +132,7 @@
 						id={`${labelId}-control`}
 						class={actionButtonClass}
 						on:click={() => {
-							downloadDatabase(localStorage.token).catch((error) => {
+							downloadDatabase(getAccessToken()).catch((error) => {
 								toast.error(`${error}`);
 							});
 						}}

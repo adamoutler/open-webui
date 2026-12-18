@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { getContext } from 'svelte';
+	import { settings } from '$lib/stores';
 	import type { Readable } from 'svelte/store';
 	import {
 		priorityDefs,
@@ -51,7 +52,9 @@
 		<Dropdown bind:show align="start" onOpenChange={() => (query = '')}>
 			<button
 				type="button"
-				class="flex size-5 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-base-100 disabled:opacity-50 dark:hover:bg-base-800"
+				class="flex {($settings?.highContrastMode ?? false)
+					? 'size-6'
+					: 'size-5'} shrink-0 items-center justify-center rounded-md transition-colors hover:bg-base-100 disabled:opacity-50 dark:hover:bg-base-800"
 				{disabled}
 				aria-label={$i18n.t('Priority for {{title}}: {{priority}}', {
 					title: chat.title,
@@ -80,7 +83,7 @@
 						on:click={() => pick(item.id)}
 					>
 						<PriorityIcon priority={item.id} />
-						<span class="min-w-0 flex-1 truncate text-left">{item.name}</span>
+						<span class="min-w-0 flex-1 truncate text-start">{item.name}</span>
 						{#if current === item.id}<Check className="size-3! shrink-0" />{/if}
 					</button>
 				{:else}
@@ -91,7 +94,7 @@
 			</DropdownMenu>
 		</Dropdown>
 	{:else}
-		<span class="flex size-5 shrink-0 items-center justify-center" aria-label={label}>
+		<span class="flex size-5 shrink-0 items-center justify-center" role="img" aria-label={label}>
 			<PriorityIcon priority={current} />
 		</span>
 	{/if}

@@ -20,13 +20,18 @@ const withDayjsLocale = async <T>(value: T) => {
 export const loadBundledResource = async (language: string): Promise<Record<string, string>> =>
 	(await import(`./locales/${language}/translation.json`)).default;
 
-const loadResource = async (language: string) =>
-	assembleSettingsTranslations(
-		await loadBundledResource(language),
-		await loadBundledResource('en-US'),
+const loadResource = async (language: string) => {
+	const [resource, english] = await Promise.all([
+		loadBundledResource(language),
+		language === 'en-US' ? undefined : loadBundledResource('en-US')
+	]);
+	return assembleSettingsTranslations(
+		resource,
+		english ?? resource,
 		overrides[language],
 		overrides['en-US']
 	);
+};
 
 export const updateI18n = async (value: I18nOverrides = {}) => {
 	overrides = value;
@@ -41,6 +46,15 @@ export const updateI18n = async (value: I18nOverrides = {}) => {
 		i18next.addResourceBundle(language, 'translation', resource);
 	}
 	i18n.set(i18next);
+};
+
+// RTL languages follow the language unless a direction is saved with the locale.
+export const applyDirection = (lang: string = i18next.language) => {
+	const dir = i18next.dir(lang);
+	document.documentElement.setAttribute(
+		'dir',
+		dir === 'rtl' ? (localStorage.getItem('layoutDirection') ?? dir) : dir
+	);
 };
 
 const createI18nStore = (i18n: i18nType) => {
@@ -63,6 +77,7 @@ const createI18nStore = (i18n: i18nType) => {
 		i18nWritable.set(i18n);
 		if (typeof document !== 'undefined') {
 			document.documentElement.setAttribute('lang', lang);
+			applyDirection(lang);
 		}
 	});
 	return i18nWritable;
@@ -87,7 +102,14 @@ const createIsLoadingStore = (i18n: i18nType) => {
 
 const languageCodes = languages.map(({ code }) => code);
 
-const toBundleCode = (code: string) => {
+const toBundleCode = (value: string) => {
+	// POSIX locales like fr_FR.UTF-8 or de_DE@euro become BCP 47 tags (fr-FR, de-DE)
+	const code = value.split(/[.@]/)[0].replace(/_/g, '-');
+	try {
+		Intl.getCanonicalLocales(code);
+	} catch {
+		return 'en-US';
+	}
 	const ownBundle = languageCodes.find((bundle) => bundle.toLowerCase() === code.toLowerCase());
 	if (ownBundle) return ownBundle;
 	const baseLanguage = code.split('-')[0].toLowerCase();

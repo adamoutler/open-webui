@@ -1,9 +1,11 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, onDestroy } from 'svelte';
 	import { readable, type Readable } from 'svelte/store';
 	import { WEBUI_API_BASE_URL } from '$lib/constants';
-	import { getFileById, getFileContentById } from '$lib/apis/files';
+	import { getFileById } from '$lib/apis/files';
 	import { safeLinkUrl } from '$lib/utils';
+	import { findQuoteSheet, readExcelWorkbook } from '$lib/utils/excelToTable';
 	import {
 		QUOTE_CONTEXT_LENGTH,
 		quoteLines,
@@ -67,9 +69,18 @@
 			if (IMAGE_EXTS.has(ext)) fileImageUrl = url;
 			else if (VIDEO_EXTS.has(ext)) fileVideoUrl = url;
 			else if (AUDIO_EXTS.has(ext)) fileAudioUrl = url;
+			if (fileVideoUrl || fileAudioUrl) {
+				const file = await getFileById(getAccessToken(), id).catch(() => null);
+				if (fileId === id) fileText = file?.data?.content ?? '';
+			}
 			if (fileImageUrl || fileVideoUrl || fileAudioUrl) return;
 
-			const data = await getFileContentById(id);
+			const response = await fetch(url, {
+				headers: { Accept: 'application/json' },
+				credentials: 'include'
+			});
+			if (!response.ok) throw await response.json().catch(() => new Error(response.statusText));
+			const data = await response.arrayBuffer();
 			if (fileId !== id || !data) return;
 			if (ext === 'pdf') fileData = data;
 			else if (ext === 'docx') fileDocxData = data;
@@ -80,7 +91,6 @@
 				const slides = (await pptxToImages(data)).images;
 				if (fileId === id) fileOfficeSlides = slides;
 			} else if (EXCEL_EXTS.has(ext)) {
-				const { readExcelWorkbook } = await import('$lib/utils/excelToTable');
 				const workbook = await readExcelWorkbook(data);
 				if (fileId === id && workbook.SheetNames.length > 0) {
 					selectedExcelSheet = workbook.SheetNames[0];
@@ -88,13 +98,21 @@
 				}
 			} else {
 				// Anything that is not readable as text fails here
-				const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+				const contentType = response.headers.get('content-type') ?? '';
+				const charset = /;\s*charset="?([^";\s]+)"?/i.exec(contentType)?.[1]?.toLowerCase() ?? '';
+				let text: string;
+				try {
+					text = new TextDecoder(charset || 'utf-8', { fatal: true }).decode(data);
+				} catch (e) {
+					if (!charset || charset === 'utf-8') throw e;
+					text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+				}
 				if (text.includes('\0')) throw new Error('The file is not text');
 				if (fileId === id) fileContent = text;
 			}
 		} catch (e) {
 			console.error(e);
-			const file = await getFileById(localStorage.token, id).catch(() => null);
+			const file = await getFileById(getAccessToken(), id).catch(() => null);
 			if (fileId === id) fileText = file?.data?.content ?? '';
 		} finally {
 			if (fileId === id) fileLoading = false;
@@ -119,7 +137,11 @@
 			passage
 				.split('\n')
 				.map((line) => line.trim())
-				.filter((line) => line.length >= 6)
+				.filter(
+					(line) =>
+						line.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]/gu, '$&$&')
+							.length >= 6
+				)
 		)
 	];
 	// Only the lines in view are drawn, so the first cited one is scrolled to
@@ -243,6 +265,9 @@
 		}));
 		hoveredText = null;
 	}
+	$: if (excelWorkbook) {
+		selectedExcelSheet = findQuoteSheet(excelWorkbook, fileQuotes) ?? excelWorkbook.SheetNames[0];
+	}
 
 	const i18n = getContext<any>('i18n');
 
@@ -292,7 +317,7 @@
 			<div
 				class="pointer-events-auto z-20 flex justify-between items-center pb-3 px-2 font-primar text-base-900 dark:text-base-0 flex-shrink-0"
 			>
-				<div class="flex-1 flex items-center justify-between pl-2">
+				<div class="flex-1 flex items-center justify-between ps-2">
 					<a
 						class="flex items-center space-x-2 hover:underline"
 						href={embed?.url}
@@ -307,7 +332,7 @@
 
 		<div class="w-full flex-1 min-h-0 relative">
 			{#if overlay}
-				<div class=" absolute top-0 left-0 right-0 bottom-0 z-10"></div>
+				<div class=" absolute top-0 start-0 end-0 bottom-0 z-10"></div>
 			{/if}
 
 			{#if embed?.file}
@@ -431,6 +456,16 @@
 								{#if openUrl}<OpenFileLink href={openUrl} label={openLabel} />{/if}
 							</svelte:fragment>
 						</FilePreview>
+						{#if fileText}
+							<div class="flex min-h-0 basis-3/5 flex-col">
+								<FilePreview
+									selectedFile={`${fileName}.md`}
+									fileContent={fileText}
+									wrapLines={true}
+									readOnly={true}
+								/>
+							</div>
+						{/if}
 					</div>
 				{:else if !fileLoading && fileSource?.passages?.length}
 					<!-- The file itself cannot be shown, but what was retrieved from it can -->

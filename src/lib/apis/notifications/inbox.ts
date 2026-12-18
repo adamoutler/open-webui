@@ -1,3 +1,4 @@
+import { getAccessToken } from '$lib/stores/session';
 import { WEBUI_API_BASE_URL } from '$lib/constants';
 
 export type InboxItem = {
@@ -37,7 +38,10 @@ export type InboxPage = {
 export async function inboxRequest<T>(path: string, method = 'GET'): Promise<T> {
 	const response = await fetch(`${WEBUI_API_BASE_URL}/notifications/inbox${path}`, {
 		method,
-		headers: { Authorization: `Bearer ${localStorage.token}`, Accept: 'application/json' }
+		headers: {
+			...(getAccessToken() && { Authorization: `Bearer ${getAccessToken()}` }),
+			Accept: 'application/json'
+		}
 	});
 	if (!response.ok) {
 		const error = await response.json().catch(() => ({}));
@@ -53,6 +57,7 @@ export async function inboxRequest<T>(path: string, method = 'GET'): Promise<T> 
 // t('{{modelName}} mentioned you')
 // t('Upcoming event')
 // t('Automation failed')
+// t('{{name}} assigned you a task')
 // t('Announcement')
 export const inboxLabels: Record<string, string> = {
 	'comment.created': '{{name}} commented',
@@ -61,7 +66,8 @@ export const inboxLabels: Record<string, string> = {
 	'channel.mentioned': '{{name}} mentioned you',
 	'chat.mentioned': '{{modelName}} mentioned you',
 	'channel.replied': '{{name}} replied',
-	'calendar.alert': 'Upcoming event',
+	'calendar.alert_triggered': 'Upcoming event',
 	'automation.run_failed': 'Automation failed',
+	'task.assigned': '{{name}} assigned you a task',
 	'system.announcement': 'Announcement'
 };

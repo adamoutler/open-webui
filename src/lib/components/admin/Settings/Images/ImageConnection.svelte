@@ -33,21 +33,27 @@
 />
 
 <div
-	class="group/setting-row flex w-full items-center gap-3 text-xs text-base-600 dark:text-base-400"
+	class="group/setting-row flex w-full items-center gap-3 text-xs text-base-800 dark:text-base-200"
 >
-	<Tooltip className="w-full relative" content={connection?.url ?? ''} placement="top-start">
-		<div class="flex w-full">
+	<Tooltip
+		className="min-w-0 flex-1 relative"
+		content={connection?.url ?? ''}
+		placement="top-start"
+	>
+		<div class="flex w-full min-w-0">
 			<div
-				class="flex-1 relative flex gap-1.5 items-center {!(connection?.config?.enable ?? true)
+				class="flex-1 min-w-0 relative flex gap-1.5 items-center {!(
+					connection?.config?.enable ?? true
+				)
 					? 'opacity-50'
 					: ''}"
 			>
-				<Photo className="size-3.5" strokeWidth="1.5" />
+				<Photo className="size-3.5 shrink-0" strokeWidth="1.5" />
 
 				<button
 					type="button"
 					on:click={() => (showConfigModal = true)}
-					class="w-full min-w-0 truncate text-left cursor-pointer bg-transparent outline-hidden text-base-600 dark:text-base-400 transition-colors duration-150 group-hover/setting-row:text-base-900 group-focus-within/setting-row:text-base-900 dark:group-hover/setting-row:text-white dark:group-focus-within/setting-row:text-white"
+					class="w-full min-w-0 truncate text-start cursor-pointer bg-transparent outline-hidden text-base-800 dark:text-base-200 transition-colors duration-150 group-hover/setting-row:text-base-900 group-focus-within/setting-row:text-base-900 dark:group-hover/setting-row:text-white dark:group-focus-within/setting-row:text-white"
 				>
 					{connection?.name || connection?.url}
 					<span class="text-base-500">{(connection?.config?.model_ids ?? []).join(', ')}</span>

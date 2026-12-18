@@ -1,10 +1,15 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getPageContext } from '$lib/utils/page';
 	const { goto, url: pageUrl, active } = getPageContext();
 
-	import { socket, user } from '$lib/stores';
+	import { mobile, socket, user } from '$lib/stores';
 
 	import { getChannelThreadMessages, sendMessage } from '$lib/apis/channels';
+	import {
+		applyResponseStreamEvent,
+		getOutputText
+	} from '$lib/components/chat/Messages/structuredOutput';
 
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import MessageInput from './MessageInput.svelte';
@@ -59,7 +64,7 @@
 		typingUsersTimeout = {};
 
 		if (channel) {
-			loading = getChannelThreadMessages(localStorage.token, channel.id, threadId, 0, 50, {
+			loading = getChannelThreadMessages(getAccessToken(), channel.id, threadId, 0, 50, {
 				around: anchor
 			}).catch((error) => {
 				if (request === loading) toast.error(String(error));
@@ -116,6 +121,18 @@
 					if (idx !== -1) {
 						messages[idx] = data;
 					}
+				}
+			} else if (type === 'message:response:completion') {
+				const idx = (messages ?? []).findIndex((message) => message.id === data.id);
+
+				// data is true until Message fetches it, and that fetch includes the response stream.
+				if (idx !== -1 && messages[idx].data !== true) {
+					const output = applyResponseStreamEvent(messages[idx].data?.output ?? [], data.event);
+					messages[idx] = {
+						...messages[idx],
+						content: getOutputText(output),
+						data: { ...messages[idx].data, output }
+					};
 				}
 			} else if (type === 'message:delete') {
 				if (data.id === threadId) {
@@ -189,7 +206,7 @@
 			return;
 		}
 
-		const res = await sendMessage(localStorage.token, channel_id, {
+		const res = await sendMessage(getAccessToken(), channel_id, {
 			parent_id: parent_id ?? undefined,
 			reply_to_id: reply_to_message?.id ?? null,
 			content: content,
@@ -223,13 +240,112 @@
 		});
 	};
 
+	const handleSocketConnect = async () => {
+		const channelId = channel?.id;
+		const currentThreadId = threadId;
+		if (!channelId || !currentThreadId || searchAnchor || messages === null) return;
+
+		const previousIds = new Set(messages.map((message) => message.id));
+		const newestPreviousAt = messages[0]?.created_at ?? 0;
+		const request = getChannelThreadMessages(
+			getAccessToken(),
+			channelId,
+			currentThreadId,
+			0,
+			50
+		).catch(() => null);
+		loading = request;
+		const latest = await request;
+		if (request !== loading) return;
+		loading = null;
+		if (
+			channel?.id !== channelId ||
+			threadId !== currentThreadId ||
+			searchAnchor ||
+			messages === null ||
+			!latest
+		)
+			return;
+
+		if (latest.length === 0) {
+			onClose();
+			return;
+		}
+
+		const currentById = new Map(messages.map((message) => [message.id, message]));
+		const latestIds = new Set(latest.map((message) => message.id));
+		const reachedTop = latest.length < 50 || latest[latest.length - 1]?.id === currentThreadId;
+
+		let overlapIdx = -1;
+		if (!reachedTop) {
+			for (let idx = messages.length - 1; idx >= 0; idx--) {
+				if (previousIds.has(messages[idx].id) && latestIds.has(messages[idx].id)) {
+					overlapIdx = idx;
+					break;
+				}
+			}
+		}
+
+		const older =
+			overlapIdx !== -1
+				? messages.slice(overlapIdx + 1).filter((message) => !latestIds.has(message.id))
+				: [];
+		if (reachedTop) {
+			top = true;
+		} else if (overlapIdx === -1) {
+			top = false;
+		}
+
+		const oldestLatestAt = latest[latest.length - 1]?.created_at ?? 0;
+		const arrived = messages
+			.slice(0, overlapIdx !== -1 ? overlapIdx : messages.length)
+			.filter(
+				(message) =>
+					!latestIds.has(message.id) &&
+					!previousIds.has(message.id) &&
+					message.created_at >= oldestLatestAt
+			);
+		const refreshed = latest.map((message) => {
+			const existing = currentById.get(message.id);
+			if (
+				existing &&
+				message.data === true &&
+				existing.data &&
+				typeof existing.data === 'object' &&
+				message.updated_at === existing.updated_at
+			) {
+				return { ...message, data: existing.data };
+			}
+			return message;
+		});
+
+		const atBottom = Boolean(
+			messagesContainerElement &&
+			messagesContainerElement.scrollHeight -
+				messagesContainerElement.scrollTop -
+				messagesContainerElement.clientHeight <=
+				50
+		);
+		const hasNewMessages = latest.some(
+			(message) => !previousIds.has(message.id) && message.created_at >= newestPreviousAt
+		);
+		messages = [...arrived, ...refreshed, ...older];
+
+		await tick();
+		if (hasNewMessages && atBottom) {
+			scrollToBottom();
+		}
+	};
+
 	onMount(() => {
 		$socket?.on('events:channel', channelEventHandler);
+		$socket?.on('connect', handleSocketConnect);
 	});
 
 	onDestroy(() => {
 		loading = null;
 		$socket?.off('events:channel', channelEventHandler);
+		$socket?.off('connect', handleSocketConnect);
 	});
 	let threadRoot: HTMLDivElement;
 
@@ -241,7 +357,7 @@
 		const unfocused =
 			$active &&
 			event.target === document.body &&
-			!document.querySelector('.modal, [role="menu"], [role="listbox"]');
+			!document.querySelector('.modal, [role="menu"], [role="listbox"], [data-dropdown]');
 		if (!inThread && !unfocused) return;
 
 		// Suggestions, voice recording, message editing and open menus handle Escape themselves.
@@ -311,11 +427,11 @@
 							replyToMessage = message;
 
 							await tick();
-							chatInputElement?.focus();
+							if (!$mobile) chatInputElement?.focus();
 						}}
 						onLoad={async () => {
 							const newMessages = await getChannelThreadMessages(
-								localStorage.token,
+								getAccessToken(),
 								channel.id,
 								threadId,
 								searchAnchor ? 0 : messages.length,
@@ -344,7 +460,7 @@
 			</div>
 		</div>
 
-		<div class=" pb-3 px-3 w-full">
+		<div class=" pb-[max(0.75rem,calc(env(safe-area-inset-bottom)/2))] px-3 w-full">
 			<MessageInput
 				{messages}
 				bind:replyToMessage

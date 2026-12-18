@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { onMount, getContext } from 'svelte';
 	import { goto } from '$app/navigation';
 	import type { AppLayoutContext } from '$lib/types';
@@ -19,7 +20,7 @@
 
 	onMount(async () => {
 		try {
-			const note = await getNoteById(localStorage.token, noteId);
+			const note = await getNoteById(getAccessToken(), noteId);
 			if (note) {
 				const pageId = new URL(href, window.location.origin).searchParams.get('page');
 				const page = note.data?.pages?.find((p) => p.id === pageId);
@@ -27,7 +28,7 @@
 
 				if (note.user_id) {
 					try {
-						const userInfo = await getUserInfoById(localStorage.token, note.user_id);
+						const userInfo = await getUserInfoById(getAccessToken(), note.user_id);
 						if (userInfo) {
 							author = capitalizeFirstLetter(userInfo.name ?? userInfo.email ?? '');
 						}
@@ -47,7 +48,7 @@
 <!-- svelte-ignore a11y-click-events-have-key-events -->
 <!-- svelte-ignore a11y-no-static-element-interactions -->
 <button
-	class="relative group py-2 px-3 w-60 flex flex-col bg-base-0 dark:bg-base-850 border border-base-50/30 dark:border-base-800/30 rounded-xl text-left cursor-pointer"
+	class="relative group py-2 px-3 w-60 flex flex-col bg-base-0 dark:bg-base-850 border border-base-50/30 dark:border-base-800/30 rounded-xl text-start cursor-pointer"
 	type="button"
 	on:click|preventDefault|stopPropagation={() => {
 		try {
