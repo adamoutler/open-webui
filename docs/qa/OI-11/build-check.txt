@@ -1,0 +1,5 @@
+=== ruff format --check ===
+3 files already formatted
+RUFF_FORMAT_CHECK_EXIT_CODE=0
+=== py_compile ===
+PY_COMPILE_EXIT_CODE=0

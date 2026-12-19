@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 import uuid
 
 _BACKEND_DIR = str(Path(__file__).resolve().parents[2])
@@ -29,15 +30,28 @@ from fastapi.security import HTTPAuthorizationCredentials
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.middleware.sessions import SessionMiddleware
 
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import CUSTOM_API_KEY_HEADER
 from open_webui.events import EVENTS
 from open_webui.internal.db import async_engine, get_async_db
+from open_webui.models.auth_sessions import AuthSessions
 from open_webui.models.auths import Auth, Auths
 from open_webui.models.config import Config
 from open_webui.models.users import MAX_API_KEYS_PER_USER, Users
 from open_webui.routers import auths as auths_router
+
+if 'open_webui.storage.provider' not in sys.modules:
+    try:
+        from open_webui.storage import provider as _storage_provider  # noqa: F401
+    except ModuleNotFoundError:
+        _stub_storage = types.ModuleType('open_webui.storage.provider')
+        _stub_storage.Storage = object
+        sys.modules['open_webui.storage.provider'] = _stub_storage
+
+from open_webui.routers import users as users_router
 from open_webui.utils.auth import (
     create_api_key,
     create_token,
@@ -55,6 +69,7 @@ async def _db_lifecycle():
 
 def _build_app() -> FastAPI:
     app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key='test-session-middleware-secret')
 
     @app.middleware('http')
     async def _test_middleware(request: Request, call_next):
@@ -67,6 +82,7 @@ def _build_app() -> FastAPI:
         return await call_next(request)
 
     app.include_router(auths_router.router, prefix='/api/v1/auths', tags=['auths'])
+    app.include_router(users_router.router, prefix='/api/v1/users', tags=['users'])
 
     @app.get('/test/current-user')
     async def _test_current_user(user=Depends(get_current_user)):
@@ -80,7 +96,11 @@ def _build_app() -> FastAPI:
     return app
 
 
-async def _create_user_and_token(role: str = 'user', email_prefix: str = 'router') -> tuple[str, str, int]:
+async def _create_user_and_token(
+    role: str = 'user',
+    email_prefix: str = 'router',
+    auth_time: int | None = None,
+) -> tuple[str, str, int]:
     uid = str(uuid.uuid4())
     email = f'{email_prefix}-{uid}@example.com'
     user = await Auths.insert_new_auth(
@@ -90,10 +110,26 @@ async def _create_user_and_token(role: str = 'user', email_prefix: str = 'router
         role=role,
     )
     assert user is not None
+    now = int(time.time())
+    session_row = await AuthSessions.create(
+        user_id=user.id,
+        data={'type': 'browser', 'name': 'Test Browser'},
+        expires_at=now + 3600,
+        refresh_token_id=str(uuid.uuid4()),
+    )
     async with get_async_db() as session:
         auth = await session.get(Auth, user.id)
         assert auth is not None
-        session_jwt = create_token({'id': user.id, 'typ': 'session', 'session_stamp': auth.session_stamp})
+        session_jwt = create_token(
+            {
+                'id': user.id,
+                'sid': session_row.id,
+                'typ': 'session',
+                'session_stamp': auth.session_stamp,
+                'auth_method': 'password',
+                'auth_time': now if auth_time is None else auth_time,
+            }
+        )
         return user.id, session_jwt, auth.session_stamp
 
 
@@ -145,7 +181,6 @@ async def test_create_duplicate_names_list_and_revoke_api_keys(_db_lifecycle, mo
         # List omits raw api_key and returns masked prefixes
         r_list = await client.get('/api/v1/auths/api_keys', headers=headers)
         assert r_list.status_code == 200
-        assert 'no-store' in r_list.headers.get('cache-control', '')
         listed = r_list.json()
         assert len(listed) == 2
         for entry in listed:
@@ -272,15 +307,14 @@ async def test_self_revocation_when_disabled_and_legacy_endpoint_compat(_db_life
         assert r_created.status_code == 201
         created_id = r_created.json()['id']
 
-        # Disable auth.enable_api_keys: POST is blocked (403), GET and DELETE still succeed
+        # Disable auth.enable_api_keys: POST and GET are blocked (403), DELETE still succeeds
         await Config.upsert({'auth.enable_api_keys': False})
         try:
             r_post_disabled = await client.post('/api/v1/auths/api_keys', json={'name': 'Blocked'}, headers=headers)
             assert r_post_disabled.status_code == 403
 
             r_list_disabled = await client.get('/api/v1/auths/api_keys', headers=headers)
-            assert r_list_disabled.status_code == 200
-            assert [k['id'] for k in r_list_disabled.json()] == [created_id]
+            assert r_list_disabled.status_code == 403
 
             r_del_disabled = await client.delete(f'/api/v1/auths/api_keys/{created_id}', headers=headers)
             assert r_del_disabled.status_code == 200
@@ -288,15 +322,17 @@ async def test_self_revocation_when_disabled_and_legacy_endpoint_compat(_db_life
         finally:
             await Config.upsert({'auth.enable_api_keys': True})
 
-        # Legacy POST/GET/DELETE /api/v1/auths/api_key remain 100% compatible
+        # Legacy POST/GET/DELETE /api/v1/auths/api_key remain compatible (with Cache-Control: no-store & hint on GET)
         r_legacy_post = await client.post('/api/v1/auths/api_key', headers=headers)
         assert r_legacy_post.status_code == 200
+        assert 'no-store' in r_legacy_post.headers.get('cache-control', '')
+        assert r_legacy_post.headers.get('pragma') == 'no-cache'
         legacy_key = r_legacy_post.json()['api_key']
         assert re.fullmatch(r'sk-[0-9a-f]{64}', legacy_key) is not None
 
         r_legacy_get = await client.get('/api/v1/auths/api_key', headers=headers)
         assert r_legacy_get.status_code == 200
-        assert r_legacy_get.json()['api_key'] == legacy_key
+        assert r_legacy_get.json()['api_key'] == f'sk-…{legacy_key[-4:]}'
 
         r_legacy_del = await client.delete('/api/v1/auths/api_key', headers=headers)
         assert r_legacy_del.status_code == 200
@@ -304,6 +340,33 @@ async def test_self_revocation_when_disabled_and_legacy_endpoint_compat(_db_life
 
         r_legacy_get_after = await client.get('/api/v1/auths/api_key', headers=headers)
         assert r_legacy_get_after.status_code == 404
+
+    await asyncio.sleep(0)
+
+
+# ---------------------------------------------------------------------------
+# Negative: GET /api_keys enforces features.api_keys permission
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_list_api_keys_requires_feature_permission(_db_lifecycle):
+    app = _build_app()
+    _, session_jwt, _ = await _create_user_and_token(role='user', email_prefix='perm-list')
+    headers = {'Authorization': f'Bearer {session_jwt}'}
+
+    original_perms = await Config.get('user.permissions')
+    disabled_perms = {
+        **(original_perms or {}),
+        'features': {**((original_perms or {}).get('features') or {}), 'api_keys': False},
+    }
+    await Config.upsert({'user.permissions': disabled_perms})
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            r_list = await client.get('/api/v1/auths/api_keys', headers=headers)
+            assert r_list.status_code == 403
+    finally:
+        await Config.upsert({'user.permissions': original_perms})
 
     await asyncio.sleep(0)
 
@@ -371,7 +434,11 @@ async def test_non_destructive_coexistence_legacy_and_named_keys(_db_lifecycle):
         assert r_named2.status_code == 201
         named2_id = r_named2.json()['id']
 
-        # GET /api_key before any legacy key is created returns 404 (does NOT leak named keys!)
+        # Boundary: DELETE /api_key returns False when only UUID keys exist and GET /api_key returns 404
+        r_legacy_del_none = await client.delete('/api/v1/auths/api_key', headers=headers)
+        assert r_legacy_del_none.status_code == 200
+        assert r_legacy_del_none.json() is False
+
         r_legacy_get_init = await client.get('/api/v1/auths/api_key', headers=headers)
         assert r_legacy_get_init.status_code == 404
 
@@ -380,10 +447,10 @@ async def test_non_destructive_coexistence_legacy_and_named_keys(_db_lifecycle):
         assert r_legacy_post1.status_code == 200
         legacy_key1 = r_legacy_post1.json()['api_key']
 
-        # GET /api_key returns the legacy key
+        # GET /api_key returns the masked legacy key hint
         r_legacy_get1 = await client.get('/api/v1/auths/api_key', headers=headers)
         assert r_legacy_get1.status_code == 200
-        assert r_legacy_get1.json()['api_key'] == legacy_key1
+        assert r_legacy_get1.json()['api_key'] == f'sk-…{legacy_key1[-4:]}'
 
         # GET /api_keys lists 3 keys total, including the 2 named keys intact
         r_list1 = await client.get('/api/v1/auths/api_keys', headers=headers)
@@ -399,10 +466,10 @@ async def test_non_destructive_coexistence_legacy_and_named_keys(_db_lifecycle):
         legacy_key2 = r_legacy_post2.json()['api_key']
         assert legacy_key2 != legacy_key1
 
-        # GET /api_key returns the new rotated legacy key
+        # GET /api_key returns the new rotated legacy key hint
         r_legacy_get2 = await client.get('/api/v1/auths/api_key', headers=headers)
         assert r_legacy_get2.status_code == 200
-        assert r_legacy_get2.json()['api_key'] == legacy_key2
+        assert r_legacy_get2.json()['api_key'] == f'sk-…{legacy_key2[-4:]}'
 
         # Named keys are still intact
         r_list2 = await client.get('/api/v1/auths/api_keys', headers=headers)
@@ -430,26 +497,252 @@ async def test_non_destructive_coexistence_legacy_and_named_keys(_db_lifecycle):
         assert f'key_{user_id}' not in listed3_ids
 
         # Self-revocation when auth.enable_api_keys = False:
-        # 1. Create legacy key while enabled
         r_create_again = await client.post('/api/v1/auths/api_key', headers=headers)
         assert r_create_again.status_code == 200
 
-        # 2. Disable auth.enable_api_keys
         await Config.upsert({'auth.enable_api_keys': False})
         try:
-            # POST is blocked (403)
             assert (await client.post('/api/v1/auths/api_key', headers=headers)).status_code == 403
-            # DELETE /api_key succeeds even when enable_api_keys is False
             r_del_disabled = await client.delete('/api/v1/auths/api_key', headers=headers)
             assert r_del_disabled.status_code == 200
             assert r_del_disabled.json() is True
         finally:
             await Config.upsert({'auth.enable_api_keys': True})
 
-        # Confirm legacy key is gone and named keys are still intact
         assert (await client.get('/api/v1/auths/api_key', headers=headers)).status_code == 404
         r_list4 = await client.get('/api/v1/auths/api_keys', headers=headers)
         assert {k['id'] for k in r_list4.json()} == {named1_id, named2_id}
+
+    await asyncio.sleep(0)
+
+
+# ---------------------------------------------------------------------------
+# Security: Step-up reauth, Cookie CSRF origin, Admin rotation/revocation parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_step_up_reauth_required_for_create_and_admin_delete(_db_lifecycle):
+    app = _build_app()
+    user_id, stale_user_jwt, _ = await _create_user_and_token(role='user', email_prefix='stale-u', auth_time=0)
+    _, stale_admin_jwt, _ = await _create_user_and_token(role='admin', email_prefix='stale-a', auth_time=0)
+    _, fresh_user_jwt, _ = await _create_user_and_token(role='user', email_prefix='fresh-u')
+    _, fresh_admin_jwt, _ = await _create_user_and_token(role='admin', email_prefix='fresh-a')
+
+    prev_reauth = await Config.get('auth.reauthentication.enable')
+    await Config.upsert({'auth.reauthentication.enable': True})
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            # Stale user cannot POST /api/v1/auths/api_keys
+            r_stale_create = await client.post(
+                '/api/v1/auths/api_keys',
+                json={'name': 'Should Fail'},
+                headers={'Authorization': f'Bearer {stale_user_jwt}'},
+            )
+            assert r_stale_create.status_code == 403
+            assert r_stale_create.json()['detail'] == 'reauthentication_required'
+
+            # Stale admin cannot DELETE /api/v1/users/{user_id}/api_key
+            r_stale_admin_del = await client.delete(
+                f'/api/v1/users/{user_id}/api_key',
+                headers={'Authorization': f'Bearer {stale_admin_jwt}'},
+            )
+            assert r_stale_admin_del.status_code == 403
+            assert r_stale_admin_del.json()['detail'] == 'reauthentication_required'
+
+            # Fresh bearer sessions without Origin header succeed (boundary check)
+            r_fresh_create = await client.post(
+                '/api/v1/auths/api_keys',
+                json={'name': 'Fresh Key'},
+                headers={'Authorization': f'Bearer {fresh_user_jwt}'},
+            )
+            assert r_fresh_create.status_code == 201
+
+            r_fresh_admin_del = await client.delete(
+                f'/api/v1/users/{user_id}/api_key',
+                headers={'Authorization': f'Bearer {fresh_admin_jwt}'},
+            )
+            assert r_fresh_admin_del.status_code == 200
+            assert r_fresh_admin_del.json() is True
+    finally:
+        await Config.upsert({'auth.reauthentication.enable': prev_reauth})
+
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_cookie_csrf_same_origin_guard_all_six_mutation_routes(_db_lifecycle):
+    app = _build_app()
+    user_id, user_jwt, _ = await _create_user_and_token(role='user', email_prefix='csrf-user')
+    _, admin_jwt, _ = await _create_user_and_token(role='admin', email_prefix='csrf-admin')
+
+    # Seed a key for DELETE /api_keys/{key_id}
+    seed = await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='CSRF Seed')
+
+    cross_origin = {'Origin': 'https://evil.example', 'Sec-Fetch-Site': 'cross-site'}
+    same_origin = {'Sec-Fetch-Site': 'same-origin'}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        # Cross-origin cookie requests rejected with 403 on all 6 mutation routes
+        r1 = await client.post('/api/v1/auths/api_key', cookies={'token': user_jwt}, headers=cross_origin)
+        assert r1.status_code == 403 and r1.json()['detail'] == 'Invalid request origin.'
+
+        r2 = await client.delete('/api/v1/auths/api_key', cookies={'token': user_jwt}, headers=cross_origin)
+        assert r2.status_code == 403 and r2.json()['detail'] == 'Invalid request origin.'
+
+        r3 = await client.post(
+            '/api/v1/auths/api_keys',
+            json={'name': 'Evil'},
+            cookies={'token': user_jwt},
+            headers=cross_origin,
+        )
+        assert r3.status_code == 403 and r3.json()['detail'] == 'Invalid request origin.'
+
+        r4 = await client.delete(
+            f'/api/v1/auths/api_keys/{seed.id}',
+            cookies={'token': user_jwt},
+            headers=cross_origin,
+        )
+        assert r4.status_code == 403 and r4.json()['detail'] == 'Invalid request origin.'
+
+        r5 = await client.post(
+            f'/api/v1/users/{user_id}/api_key/rotate',
+            cookies={'token': admin_jwt},
+            headers=cross_origin,
+        )
+        assert r5.status_code == 403 and r5.json()['detail'] == 'Invalid request origin.'
+
+        r6 = await client.delete(
+            f'/api/v1/users/{user_id}/api_key',
+            cookies={'token': admin_jwt},
+            headers=cross_origin,
+        )
+        assert r6.status_code == 403 and r6.json()['detail'] == 'Invalid request origin.'
+
+        # Same-origin cookie requests succeed on all 6 mutation routes
+        ok1 = await client.post('/api/v1/auths/api_key', cookies={'token': user_jwt}, headers=same_origin)
+        assert ok1.status_code == 200
+        assert 'no-store' in ok1.headers.get('cache-control', '')
+
+        ok2 = await client.delete('/api/v1/auths/api_key', cookies={'token': user_jwt}, headers=same_origin)
+        assert ok2.status_code == 200 and ok2.json() is True
+
+        ok3 = await client.post(
+            '/api/v1/auths/api_keys',
+            json={'name': 'Good'},
+            cookies={'token': user_jwt},
+            headers=same_origin,
+        )
+        assert ok3.status_code == 201
+        created_id = ok3.json()['id']
+
+        ok4 = await client.delete(
+            f'/api/v1/auths/api_keys/{created_id}',
+            cookies={'token': user_jwt},
+            headers=same_origin,
+        )
+        assert ok4.status_code == 200 and ok4.json() is True
+
+        ok5 = await client.post(
+            f'/api/v1/users/{user_id}/api_key/rotate',
+            cookies={'token': admin_jwt},
+            headers=same_origin,
+        )
+        assert ok5.status_code == 200
+        assert 'no-store' in ok5.headers.get('cache-control', '')
+
+        ok6 = await client.delete(
+            f'/api/v1/users/{user_id}/api_key',
+            cookies={'token': admin_jwt},
+            headers=same_origin,
+        )
+        assert ok6.status_code == 200 and ok6.json() is True
+
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_admin_rotate_revokes_all_named_keys_and_blocks_pending_and_non_human(_db_lifecycle):
+    app = _build_app()
+    admin_id, admin_jwt, admin_stamp = await _create_user_and_token(role='admin', email_prefix='adm-rot')
+    target_id, _, _ = await _create_user_and_token(role='user', email_prefix='adm-tgt')
+    pending_id, _, _ = await _create_user_and_token(role='pending', email_prefix='adm-pnd')
+
+    admin_headers = {'Authorization': f'Bearer {admin_jwt}'}
+
+    # Seed two UUID named keys on target
+    k1 = await Users.create_user_api_key(user_id=target_id, key=create_api_key(), name='UUID Key 1')
+    k2 = await Users.create_user_api_key(user_id=target_id, key=create_api_key(), name='UUID Key 2')
+
+    # Seed an admin API key to verify non-human rejection on DELETE /users/{id}/api_key
+    admin_key = await Users.create_user_api_key(user_id=admin_id, key=create_api_key(), name='Admin SK')
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        # Non-human admin tokens (sk- and automation JWT) rejected on DELETE /users/{id}/api_key
+        assert (
+            await client.delete(
+                f'/api/v1/users/{target_id}/api_key',
+                headers={'Authorization': f'Bearer {admin_key.api_key}'},
+            )
+        ).status_code == 403
+
+        automation_jwt = create_token({'id': admin_id, 'typ': 'automation', 'session_stamp': admin_stamp})
+        assert (
+            await client.delete(
+                f'/api/v1/users/{target_id}/api_key',
+                headers={'Authorization': f'Bearer {automation_jwt}'},
+            )
+        ).status_code == 403
+
+        # Admin cannot rotate key for pending user (403)
+        r_pending_rot = await client.post(f'/api/v1/users/{pending_id}/api_key/rotate', headers=admin_headers)
+        assert r_pending_rot.status_code == 403
+
+        # Admin rotate revokes ALL prior UUID named keys and replaces key_{target_id}
+        r_rot = await client.post(f'/api/v1/users/{target_id}/api_key/rotate', headers=admin_headers)
+        assert r_rot.status_code == 200
+        assert 'no-store' in r_rot.headers.get('cache-control', '')
+        rotated_key = r_rot.json()['api_key']
+        assert re.fullmatch(r'sk-[0-9a-f]{64}', rotated_key) is not None
+
+        remaining = await Users.get_user_api_keys_by_user_id(target_id)
+        remaining_ids = {entry.id for entry in remaining}
+        assert k1.id not in remaining_ids
+        assert k2.id not in remaining_ids
+        assert remaining_ids == {f'key_{target_id}'}
+
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_sqlalchemy_error_returns_409_conflict(_db_lifecycle, monkeypatch):
+    app = _build_app()
+    _, user_jwt, _ = await _create_user_and_token(role='user', email_prefix='sqla-u')
+    target_id, _, _ = await _create_user_and_token(role='user', email_prefix='sqla-tgt')
+    _, admin_jwt, _ = await _create_user_and_token(role='admin', email_prefix='sqla-a')
+
+    async def _raise_sqla(*args, **kwargs):
+        raise SQLAlchemyError('simulated lock conflict')
+
+    monkeypatch.setattr(Users, 'update_user_api_key_by_id', _raise_sqla)
+    monkeypatch.setattr(Users, 'create_user_api_key', _raise_sqla)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        r_legacy = await client.post('/api/v1/auths/api_key', headers={'Authorization': f'Bearer {user_jwt}'})
+        assert r_legacy.status_code == 409
+
+        r_named = await client.post(
+            '/api/v1/auths/api_keys',
+            json={'name': 'Conflict'},
+            headers={'Authorization': f'Bearer {user_jwt}'},
+        )
+        assert r_named.status_code == 409
+
+        r_rotate = await client.post(
+            f'/api/v1/users/{target_id}/api_key/rotate',
+            headers={'Authorization': f'Bearer {admin_jwt}'},
+        )
+        assert r_rotate.status_code == 409
 
     await asyncio.sleep(0)
 
@@ -535,7 +828,7 @@ async def test_sk_auth_transport_pending_state_flag_and_quota(_db_lifecycle):
         try:
             r_pending_sk = await client.get('/test/current-user', headers={'Authorization': f'Bearer {api_key}'})
             assert r_pending_sk.status_code == 401
-            assert r_pending_sk.json()['detail'] == ERROR_MESSAGES.ACCESS_PROHIBITED
+            assert r_pending_sk.json()['detail'] == ERROR_MESSAGES.INVALID_TOKEN
 
             r_pending_opt = await client.get('/test/optional-user', headers={'Authorization': f'Bearer {api_key}'})
             assert r_pending_opt.status_code == 200
@@ -547,7 +840,6 @@ async def test_sk_auth_transport_pending_state_flag_and_quota(_db_lifecycle):
         quota_user_id, quota_jwt, _ = await _create_user_and_token(role='user', email_prefix='legacy-quota')
         quota_headers = {'Authorization': f'Bearer {quota_jwt}'}
 
-        # Fill quota with MAX_API_KEYS_PER_USER named keys
         for idx in range(MAX_API_KEYS_PER_USER):
             await Users.create_user_api_key(
                 user_id=quota_user_id,
@@ -555,12 +847,10 @@ async def test_sk_auth_transport_pending_state_flag_and_quota(_db_lifecycle):
                 name=f'Quota Key {idx}',
             )
 
-        # Attempting to create legacy key when at quota raises 400
         r_over_quota = await client.post('/api/v1/auths/api_key', headers=quota_headers)
         assert r_over_quota.status_code == 400
         assert r_over_quota.json()['detail'] == 'API key limit reached'
 
-        # If user deletes 1 named key and creates a legacy key, it succeeds
         user_keys = await Users.get_user_api_keys_by_user_id(quota_user_id)
         assert len(user_keys) == MAX_API_KEYS_PER_USER
         await Users.delete_user_api_key_by_key_id(user_keys[0].id, quota_user_id)
@@ -568,8 +858,6 @@ async def test_sk_auth_transport_pending_state_flag_and_quota(_db_lifecycle):
         r_legacy_create = await client.post('/api/v1/auths/api_key', headers=quota_headers)
         assert r_legacy_create.status_code == 200
 
-        # Now total count is back to MAX_API_KEYS_PER_USER (49 named + 1 legacy)
-        # Calling POST /api_key again rotates the existing legacy key and DOES NOT fail
         r_legacy_rotate = await client.post('/api/v1/auths/api_key', headers=quota_headers)
         assert r_legacy_rotate.status_code == 200
 

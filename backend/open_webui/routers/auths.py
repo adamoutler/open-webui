@@ -103,7 +103,7 @@ from open_webui.utils.sessions import (
     start_session,
 )
 from pydantic import AliasChoices, BaseModel, Field, SecretStr, StrictStr, field_validator
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(route_class=MfaRoute)
@@ -1694,6 +1694,13 @@ async def update_oauth_config(request: Request, form_data: OAuthConfigForm, user
     return await get_oauth_config_values()
 
 
+async def _require_api_key_mutation_origin(request: Request):
+    if getattr(request.state, 'via_cookie', False) or (
+        'token' in request.cookies and not request.headers.get('Authorization')
+    ):
+        await require_same_origin(request)
+
+
 async def _check_api_key_permission(request: Request, user, db: AsyncSession):
     if not getattr(request.state, 'enable_api_keys', True):
         raise HTTPException(
@@ -1713,8 +1720,12 @@ async def _check_api_key_permission(request: Request, user, db: AsyncSession):
 # create api key
 @router.post('/api_key', response_model=ApiKey)
 async def generate_api_key(
-    request: Request, user=Depends(get_verified_human_user), db: AsyncSession = Depends(get_async_session)
+    request: Request,
+    response: Response,
+    user=Depends(get_verified_human_user),
+    db: AsyncSession = Depends(get_async_session),
 ):
+    await _require_api_key_mutation_origin(request)
     await _check_api_key_permission(request, user, db)
 
     await require_recent_auth(request)
@@ -1723,6 +1734,11 @@ async def generate_api_key(
         success = await Users.update_user_api_key_by_id(user.id, api_key, db=db)
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except SQLAlchemyError:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail='Concurrent API key update conflict. Please retry.',
+        )
 
     if success:
         await publish_event(
@@ -1732,6 +1748,8 @@ async def generate_api_key(
             subject_id=user.id,
             subject_type='user',
         )
+        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+        response.headers['Pragma'] = 'no-cache'
         return {
             'api_key': api_key,
         }
@@ -1744,6 +1762,7 @@ async def generate_api_key(
 async def delete_api_key(
     request: Request, user=Depends(get_verified_human_user), db: AsyncSession = Depends(get_async_session)
 ):
+    await _require_api_key_mutation_origin(request)
     success = await Users.delete_user_api_key_by_key_id(f'key_{user.id}', user.id, db=db)
     if success:
         await publish_event(
@@ -1774,9 +1793,11 @@ async def get_api_key(
 # list user api keys
 @router.get('/api_keys', response_model=list[ApiKeyResponse])
 async def list_api_keys(
+    request: Request,
     user=Depends(get_verified_human_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    await _check_api_key_permission(request, user, db)
     return await Users.get_user_api_keys_by_user_id(user.id, db=db)
 
 
@@ -1789,7 +1810,9 @@ async def create_user_api_key_endpoint(
     user=Depends(get_verified_human_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    await _require_api_key_mutation_origin(request)
     await _check_api_key_permission(request, user, db)
+    await require_recent_auth(request)
 
     if form_data.expires_at is not None and form_data.expires_at <= int(time.time()):
         raise HTTPException(
@@ -1808,6 +1831,11 @@ async def create_user_api_key_endpoint(
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Concurrent API key update conflict. Please retry.',
+        )
 
     await publish_event(
         request,
@@ -1834,6 +1862,7 @@ async def delete_user_api_key_endpoint(
     user=Depends(get_verified_human_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    await _require_api_key_mutation_origin(request)
     deleted = await Users.delete_user_api_key_by_key_id(key_id, user.id, db=db)
     if not deleted:
         raise HTTPException(

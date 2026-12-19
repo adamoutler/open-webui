@@ -1,0 +1,7 @@
+64f044f337a306c0820ad2f23278dde9dd0d3d3abc9bee86155f16848d099a78  backend/open_webui/routers/auths.py
+331eca8933cd84d212047258315e023798b2117d80dead7d56d5c09ab0d1e64e  backend/open_webui/routers/users.py
+99215ade29c0acfbb808a955c025d77ccb782aaec1cbf748496d25b35648fd67  backend/open_webui/test/test_api_keys_router.py
+79833fb72b51b20214c26f5c33850277ca48abcbdbc25161f4d188ae12171d61  docs/qa/OI-11/git-diff.patch
+faa3815fca34c7e0de6f6aaad2571b710451ccb36c555a493fb50e1789f61c12  docs/qa/OI-11/unit-test-results.txt
+1b07e2515004b59d060ad6df16022d6b9e0031b477044933b4b2cea9354bf2f6  docs/qa/OI-11/build-check.txt
+5160ed0c669a052881ba71e30f06ee5c024ef41f873fb7684506ecf7383a9bcd  docs/qa/OI-11/message-to-reality-checker.md
