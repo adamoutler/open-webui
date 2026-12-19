@@ -47,8 +47,10 @@ from open_webui.storage.provider import Storage
 from open_webui.runs import stop_item_runs
 from open_webui.utils.access_control import fill_missing_permissions, get_permissions, has_permission
 from open_webui.utils.auth import (
+    VERIFIED_USER_ROLES,
     create_api_key,
     get_admin_user,
+    get_human_user,
     get_password_hash,
     get_verified_user,
     require_recent_auth,
@@ -57,8 +59,10 @@ from open_webui.utils.auth import (
 )
 from open_webui.utils.chat_variables import ChatVariablesError, normalize_user_variables, validate_user_variables
 from open_webui.utils.misc import validate_email_format
+from open_webui.utils.sessions import require_same_origin
 from open_webui.utils.validate import BACKGROUND_IMAGE_MAX_BYTES, validate_background_image
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import Headers
 
@@ -1079,13 +1083,22 @@ async def rotate_user_api_key_by_id(
     response: Response,
     user_id: str,
     session_user: UserModel = Depends(get_admin_user),
+    _human_user=Depends(get_human_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    if getattr(request.state, 'via_cookie', False) or (
+        'token' in request.cookies and not request.headers.get('Authorization')
+    ):
+        await require_same_origin(request)
+
     target_user = await Users.get_user_by_id(user_id, db=db)
     if target_user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.USER_NOT_FOUND)
 
     if target_user.archived_at:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACTION_PROHIBITED)
+
+    if target_user.role not in VERIFIED_USER_ROLES:
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACTION_PROHIBITED)
 
     first_user = await Users.get_first_user(db=db)
@@ -1100,7 +1113,16 @@ async def rotate_user_api_key_by_id(
 
     await require_recent_auth(request)
     api_key = create_api_key()
-    await Users.update_user_api_key_by_id(user_id, api_key, db=db)
+    try:
+        await Users.delete_user_api_key_by_id(user_id, db=db)
+        await Users.update_user_api_key_by_id(user_id, api_key, db=db)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Concurrent API key update conflict. Please retry.',
+        )
     await publish_event(
         request,
         EVENTS.AUTH_API_KEY_CREATED,
@@ -1118,8 +1140,14 @@ async def delete_user_api_key_by_id(
     request: Request,
     user_id: str,
     session_user: UserModel = Depends(get_admin_user),
+    _human_user=Depends(get_human_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    if getattr(request.state, 'via_cookie', False) or (
+        'token' in request.cookies and not request.headers.get('Authorization')
+    ):
+        await require_same_origin(request)
+
     target_user = await Users.get_user_by_id(user_id, db=db)
     if target_user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.USER_NOT_FOUND)
@@ -1128,6 +1156,7 @@ async def delete_user_api_key_by_id(
     if first_user and first_user.id == user_id and session_user.id != user_id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACTION_PROHIBITED)
 
+    await require_recent_auth(request)
     # Revocation must remain available when API keys or the user's permission are disabled.
     await Users.delete_user_api_key_by_id(user_id, db=db)
     await publish_event(
