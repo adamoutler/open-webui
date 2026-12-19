@@ -1,0 +1,5 @@
+=== ruff format --check ===
+3 files already formatted
+RUFF_EXIT_CODE=0
+=== python3 -m py_compile ===
+PY_COMPILE_EXIT_CODE=0

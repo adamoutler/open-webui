@@ -1,0 +1,7 @@
+91b4b250576b0f8464f51751f45015d999ff0500807c318843ddc3d0ffc7addd  backend/open_webui/models/users.py
+56b88e9bbdd6fba4775208770a84b48cb9cd57a72ffa63605ab983ccab4d711d  backend/open_webui/utils/auth.py
+cc8099c2ef37219d4283ec1b34390bacafddfd69b5a3b5137421ce6a345d684d  backend/open_webui/test/test_api_keys_model.py
+dba26abbb21c2ace19b2d0aae98d2bfdeb8823976b0d0dbca3eaa8a8b9dc967a  docs/qa/OI-10/git-diff.patch
+300b49fdc34943019122119eebda588350675e7e106cf3b2adf69a9f4e8e1bd7  docs/qa/OI-10/unit-test-results.txt
+ac6dd2ea8e2b8fc1deb0b9f57acd5a8fa26451ed50f5e64393b09c24bd972d20  docs/qa/OI-10/build-check.txt
+2a7ab8fdd97e61ed8de1d7e9b5823aac005146e442130ddd4d87327f8c1b6bd8  docs/qa/OI-10/message-to-reality-checker.md

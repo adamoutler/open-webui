@@ -1,0 +1,63 @@
+/home/adamoutler/MeatloafBot/active-projects/open-webui/.venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+============================= test session starts ==============================
+platform linux -- Python 3.12.7, pytest-9.2.0, pluggy-1.7.0 -- /home/adamoutler/MeatloafBot/active-projects/open-webui/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/adamoutler/MeatloafBot/active-projects/open-webui
+configfile: pyproject.toml
+plugins: anyio-4.16.0, asyncio-1.5.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 17 items
+
+backend/open_webui/test/test_api_keys_model.py::test_multi_key_creation_sha256_storage_duplicate_names_and_ordering PASSED [  5%]
+backend/open_webui/test/test_api_keys_model.py::test_format_api_key_prefix_and_create_form_validation PASSED [ 11%]
+backend/open_webui/test/test_api_keys_model.py::test_api_key_expiration_and_throttled_last_used_at PASSED [ 17%]
+backend/open_webui/test/test_api_keys_model.py::test_get_user_by_api_key_rejects_archived_pending_and_oversized PASSED [ 23%]
+backend/open_webui/test/test_api_keys_model.py::test_set_archived_deletes_api_keys_permanently PASSED [ 29%]
+backend/open_webui/test/test_api_keys_model.py::test_get_user_api_key_hint_by_id_isolates_legacy_slot PASSED [ 35%]
+backend/open_webui/test/test_api_keys_model.py::test_quota_counts_unexpired_only_and_rejects_missing_user PASSED [ 41%]
+backend/open_webui/test/test_api_keys_model.py::test_create_api_key_uses_256_bit_csprng_hex PASSED [ 47%]
+backend/open_webui/test/test_api_keys_model.py::test_idor_delete_max_keys_cap_and_delete_user_cleanup PASSED [ 52%]
+backend/open_webui/test/test_api_keys_model.py::test_update_user_api_key_preserves_named_keys PASSED [ 58%]
+backend/open_webui/test/test_api_keys_model.py::test_get_user_by_api_key_handles_last_used_at_exception PASSED [ 64%]
+backend/open_webui/test/test_api_keys_model.py::test_delete_user_api_key_by_id_emergency_killswitch PASSED [ 70%]
+backend/open_webui/test/test_api_keys_model.py::test_custom_api_key_header_rejects_non_sk_prefix PASSED [ 76%]
+backend/open_webui/test/test_api_keys_model.py::test_via_cookie_anti_spoofing_and_cookie_preservation PASSED [ 82%]
+backend/open_webui/test/test_api_keys_model.py::test_trusted_email_header_enforced_on_api_key_auth PASSED [ 88%]
+backend/open_webui/test/test_api_keys_model.py::test_check_api_key_endpoint_trailing_slash_root_and_traversal PASSED [ 94%]
+backend/open_webui/test/test_api_keys_model.py::test_get_verified_human_user_rejects_archived_and_pending PASSED [100%]
+
+=============================== warnings summary ===============================
+.venv/lib/python3.12/site-packages/typer/__init__.py:24
+  /home/adamoutler/MeatloafBot/active-projects/open-webui/.venv/lib/python3.12/site-packages/typer/__init__.py:24: DeprecationWarning: 'click.utils.get_binary_stream' is deprecated and will be removed in Click 9.0.
+    from click.utils import get_binary_stream as get_binary_stream
+
+.venv/lib/python3.12/site-packages/typer/__init__.py:25
+  /home/adamoutler/MeatloafBot/active-projects/open-webui/.venv/lib/python3.12/site-packages/typer/__init__.py:25: DeprecationWarning: 'click.utils.get_text_stream' is deprecated and will be removed in Click 9.0.
+    from click.utils import get_text_stream as get_text_stream
+
+backend/open_webui/internal/db.py:474
+  /home/adamoutler/MeatloafBot/active-projects/open-webui/backend/open_webui/internal/db.py:474: MovedIn20Warning: The ``declarative_base()`` function is now available as sqlalchemy.orm.declarative_base(). (deprecated since: 2.0) (Background on SQLAlchemy 2.0 at: https://sqlalche.me/e/b8d9)
+    Base = declarative_base(metadata=metadata_obj)
+
+.venv/lib/python3.12/site-packages/alembic/config.py:612
+  /home/adamoutler/MeatloafBot/active-projects/open-webui/.venv/lib/python3.12/site-packages/alembic/config.py:612: DeprecationWarning: No path_separator found in configuration; falling back to legacy splitting on spaces, commas, and colons for prepend_sys_path.  Consider adding path_separator=os to Alembic config.
+    util.warn_deprecated(
+
+backend/open_webui/migrations/versions/1af9b942657b_migrate_tags.py:25
+  /home/adamoutler/MeatloafBot/active-projects/open-webui/backend/open_webui/migrations/versions/1af9b942657b_migrate_tags.py:25: SADeprecationWarning: The from_engine() method on Inspector is deprecated and will be removed in a future release.  Please use the sqlalchemy.inspect() function on an Engine or Connection in order to acquire an Inspector. (deprecated since: 1.4)
+    inspector = Inspector.from_engine(conn)
+
+backend/open_webui/migrations/versions/3ab32c4b8f59_update_tags.py:24
+  /home/adamoutler/MeatloafBot/active-projects/open-webui/backend/open_webui/migrations/versions/3ab32c4b8f59_update_tags.py:24: SADeprecationWarning: The from_engine() method on Inspector is deprecated and will be removed in a future release.  Please use the sqlalchemy.inspect() function on an Engine or Connection in order to acquire an Inspector. (deprecated since: 1.4)
+    inspector = Inspector.from_engine(conn)
+
+../../../.local/share/uv/python/cpython-3.12.7-linux-x86_64-gnu/lib/python3.12/contextlib.py:144
+  /home/adamoutler/.local/share/uv/python/cpython-3.12.7-linux-x86_64-gnu/lib/python3.12/contextlib.py:144: SAWarning: Table '_alembic_tmp_tag' specifies columns 'id' as primary_key=True, not matching locally specified columns 'id', 'user_id'; setting the current primary key columns to 'id', 'user_id'. This warning may become an exception in a future release
+    next(self.gen)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+======================== 17 passed, 7 warnings in 1.97s ========================
+PYTEST_EXIT_CODE=0

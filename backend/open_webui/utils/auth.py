@@ -451,6 +451,8 @@ async def get_current_user(
         token = auth_token.credentials
         from_cookie = False
     elif CUSTOM_API_KEY_HEADER and (custom_key := request.headers.get(CUSTOM_API_KEY_HEADER)) is not None:
+        if not custom_key.startswith('sk-'):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.INVALID_TOKEN)
         token = custom_key
         from_cookie = False
     elif 'token' in request.cookies:
@@ -459,6 +461,8 @@ async def get_current_user(
     elif hasattr(request.state, 'token') and request.state.token:
         token = request.state.token.credentials
         from_cookie = False
+
+    request.state.via_cookie = from_cookie
 
     if token is None:
         raise HTTPException(status_code=401, detail='Not authenticated')
@@ -469,6 +473,14 @@ async def get_current_user(
     # auth by api key
     if token.startswith('sk-'):
         user = await get_current_user_by_api_key(request, token)
+
+        if WEBUI_AUTH_TRUSTED_EMAIL_HEADER:
+            trusted_email = request.headers.get(WEBUI_AUTH_TRUSTED_EMAIL_HEADER, '').lower()
+            if trusted_email and user.email != trusted_email:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail='User mismatch. Please sign in again.',
+                )
 
         # Add user info to current span
         if ENABLE_OTEL:
@@ -499,7 +511,7 @@ async def get_current_user(
         if data is not None and 'id' in data:
             user = await get_token_user(
                 data,
-                via_cookie=auth_token is None and 'token' in request.cookies,
+                via_cookie=from_cookie,
             )
             if user is None:
                 raise HTTPException(
@@ -541,16 +553,17 @@ async def get_current_user(
                 detail=ERROR_MESSAGES.UNAUTHORIZED,
             )
     except Exception as e:
-        # Delete the token cookie
-        if request.cookies.get('token'):
-            response.delete_cookie('token')
+        if from_cookie:
+            # Delete the token cookie
+            if request.cookies.get('token'):
+                response.delete_cookie('token')
 
-        if request.cookies.get('oauth_id_token'):
-            response.delete_cookie('oauth_id_token')
+            if request.cookies.get('oauth_id_token'):
+                response.delete_cookie('oauth_id_token')
 
-        # Delete OAuth session if present
-        if request.cookies.get('oauth_session_id'):
-            response.delete_cookie('oauth_session_id')
+            # Delete OAuth session if present
+            if request.cookies.get('oauth_session_id'):
+                response.delete_cookie('oauth_session_id')
 
         raise e
 
@@ -559,9 +572,19 @@ def check_api_key_endpoint(request, config_values):
     """Refuse a path outside the endpoints admins allow API keys, when they limit them."""
     if config_values.get('auth.api_key.endpoint_restrictions'):
         allowed_endpoints = config_values.get('auth.api_key.allowed_endpoints', '')
-        allowed_paths = [path.strip() for path in str(allowed_endpoints).split(',') if path.strip()]
+        allowed_paths = [
+            '/' if p == '/' else p.rstrip('/') for path in str(allowed_endpoints).split(',') if (p := path.strip())
+        ]
         request_path = request.scope['path']  # Use raw ASGI path — not spoofable via Host header (CVE-2026-48710)
-        is_allowed = any(request_path == allowed or request_path.startswith(allowed + '/') for allowed in allowed_paths)
+        if '..' in request_path.split('/'):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+            )
+        is_allowed = any(
+            allowed == '/' or request_path == allowed or request_path.startswith(allowed + '/')
+            for allowed in allowed_paths
+        )
         if not is_allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -674,6 +697,8 @@ async def get_optional_verified_user_from_request(request: Request):
         token = auth_token.credentials
         from_cookie = False
     elif CUSTOM_API_KEY_HEADER and (custom_key := request.headers.get(CUSTOM_API_KEY_HEADER)) is not None:
+        if not custom_key.startswith('sk-'):
+            return None
         token = custom_key
         from_cookie = False
     elif 'token' in request.cookies:
@@ -692,11 +717,15 @@ async def get_optional_verified_user_from_request(request: Request):
     try:
         if token.startswith('sk-'):
             user = await get_current_user_by_api_key(request, token)
+            if WEBUI_AUTH_TRUSTED_EMAIL_HEADER:
+                trusted_email = request.headers.get(WEBUI_AUTH_TRUSTED_EMAIL_HEADER, '').lower()
+                if trusted_email and user.email != trusted_email:
+                    return None
             return user if is_verified_user(user) else None
 
         return await get_verified_user_by_token(
             token,
-            via_cookie=auth_token is None and 'token' in request.cookies,
+            via_cookie=from_cookie,
         )
     except HTTPException:
         return None
@@ -881,7 +910,7 @@ async def get_human_user(request: Request, user=Depends(get_current_user)):
 
 async def get_verified_human_user(user=Depends(get_human_user)):
     """Require an active human session belonging to a verified user role."""
-    if user is None or user.role not in VERIFIED_USER_ROLES:
+    if not is_verified_user(user):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,

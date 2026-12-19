@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import logging
 import time
+import unicodedata
 import uuid
 from typing import Literal, Optional
 from open_webui.env import DATABASE_USER_ACTIVE_STATUS_UPDATE_INTERVAL
@@ -323,8 +324,9 @@ class ApiKeyCreateForm(BaseModel):
     @field_validator('name')
     @classmethod
     def validate_name(cls, v: str) -> str:
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
-            raise ValueError('API key name must not contain control characters')
+        v = unicodedata.normalize('NFC', v)
+        if any(unicodedata.category(ch) in {'Cc', 'Cf', 'Cn', 'Co', 'Cs'} for ch in v):
+            raise ValueError('API key name must not contain control or format characters')
         v = v.strip()
         if not 1 <= len(v) <= 100:
             raise ValueError('API key name must be between 1 and 100 characters')
@@ -536,17 +538,15 @@ class UsersTable:
         if not api_key or len(api_key) > 256:
             return None
         now = int(time.time())
-        from open_webui.models.auths import Auth
-
         api_key_hash = hashlib.sha256(api_key.encode()).hexdigest()
         async with get_async_db_context(db) as session:
             result = await session.execute(
                 select(User, ApiKey.id, ApiKey.last_used_at)
                 .join(ApiKey, User.id == ApiKey.user_id)
-                .join(Auth, User.id == Auth.id)
                 .where(
                     ApiKey.key == api_key_hash,
-                    Auth.active.is_(True),
+                    User.archived_at.is_(None),
+                    User.role.in_({'user', 'admin'}),
                     or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now),
                 ),
             )
@@ -1011,6 +1011,7 @@ class UsersTable:
 
                 await Auths.revoke_sessions_by_user_id(id, db=session)
                 await session.execute(delete(OAuthSession).where(OAuthSession.user_id == id))
+                await session.execute(delete(ApiKey).where(ApiKey.user_id == id))
             now = int(time.time())
             user.archived_at = now if archived_by else None
             user.archived_by = archived_by
@@ -1065,12 +1066,8 @@ class UsersTable:
                 select(ApiKey)
                 .where(
                     ApiKey.user_id == id,
+                    ApiKey.id == f'key_{id}',
                     or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now),
-                )
-                .order_by(
-                    case((ApiKey.id == f'key_{id}', 0), else_=1),
-                    ApiKey.created_at.desc(),
-                    ApiKey.id.asc(),
                 )
                 .limit(1)
             )
@@ -1081,15 +1078,24 @@ class UsersTable:
         self, id: str, api_key: str, max_keys: int = MAX_API_KEYS_PER_USER, db: AsyncSession | None = None
     ) -> bool:
         async with get_async_db_context(db) as session:
-            await session.execute(select(User.id).where(User.id == id).with_for_update())
+            locked_user_id = await session.scalar(select(User.id).where(User.id == id).with_for_update())
+            if locked_user_id is None:
+                raise ValueError('User not found')
+            now_ts = int(time.time())
             existing = await session.scalar(select(ApiKey.id).where(ApiKey.user_id == id, ApiKey.id == f'key_{id}'))
             if not existing:
-                count = await session.scalar(select(func.count()).select_from(ApiKey).where(ApiKey.user_id == id))
+                count = await session.scalar(
+                    select(func.count())
+                    .select_from(ApiKey)
+                    .where(
+                        ApiKey.user_id == id,
+                        or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now_ts),
+                    )
+                )
                 if (count or 0) >= max_keys:
                     raise ValueError('API key limit reached')
 
             await session.execute(delete(ApiKey).where(ApiKey.user_id == id, ApiKey.id == f'key_{id}'))
-            now_ts = int(time.time())
             new_key = ApiKey(
                 id=f'key_{id}',
                 user_id=id,
@@ -1119,12 +1125,21 @@ class UsersTable:
     ) -> ApiKeyCreatedResponse:
         """Create a named API key for a user while enforcing the per-user key cap."""
         async with get_async_db_context(db) as session:
-            await session.execute(select(User.id).where(User.id == user_id).with_for_update())
-            count = await session.scalar(select(func.count()).select_from(ApiKey).where(ApiKey.user_id == user_id))
+            locked_user_id = await session.scalar(select(User.id).where(User.id == user_id).with_for_update())
+            if locked_user_id is None:
+                raise ValueError('User not found')
+            now_ts = int(time.time())
+            count = await session.scalar(
+                select(func.count())
+                .select_from(ApiKey)
+                .where(
+                    ApiKey.user_id == user_id,
+                    or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now_ts),
+                )
+            )
             if (count or 0) >= max_keys:
                 raise ValueError('API key limit reached')
 
-            now_ts = int(time.time())
             hint = f'{key[:3]}…{key[-4:]}' if key and len(key) >= 7 else 'sk-…****'
             new_key = ApiKey(
                 id=str(uuid.uuid4()),
@@ -1138,7 +1153,14 @@ class UsersTable:
             session.add(new_key)
             await session.flush()
 
-            count = await session.scalar(select(func.count()).select_from(ApiKey).where(ApiKey.user_id == user_id))
+            count = await session.scalar(
+                select(func.count())
+                .select_from(ApiKey)
+                .where(
+                    ApiKey.user_id == user_id,
+                    or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now_ts),
+                )
+            )
             if (count or 0) > max_keys:
                 await session.rollback()
                 raise ValueError('API key limit reached')

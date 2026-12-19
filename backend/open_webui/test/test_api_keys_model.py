@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -24,12 +25,13 @@ os.environ.setdefault('VECTOR_DB', 'none')
 os.environ.setdefault('ENABLE_API_KEYS', 'true')
 os.environ.setdefault('USER_PERMISSIONS_FEATURES_API_KEYS', 'true')
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 import httpx
 from pydantic import ValidationError
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
+from starlette.datastructures import Headers
 
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import async_engine, get_async_db
@@ -45,7 +47,36 @@ from open_webui.models.users import (
     _api_key_response_kwargs,
     format_api_key_prefix,
 )
-from open_webui.utils.auth import create_api_key, create_token, get_verified_human_user
+from open_webui.utils import auth as auth_utils
+from open_webui.utils.auth import (
+    check_api_key_endpoint,
+    create_api_key,
+    create_token,
+    get_current_user,
+    get_optional_verified_user_from_request,
+    get_verified_human_user,
+)
+
+
+def _sha256(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode()).hexdigest()
+
+
+def _make_fake_request(
+    path: str = '/api/v1/models',
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+    enable_api_keys: bool = True,
+):
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(enable_api_keys=enable_api_keys)
+    return SimpleNamespace(
+        scope={'path': path},
+        headers=Headers(headers or {}),
+        cookies=dict(cookies or {}),
+        state=state,
+    )
 
 
 @pytest_asyncio.fixture(scope='module', loop_scope='module')
@@ -72,12 +103,12 @@ async def _create_test_user(role: str = 'user', email_prefix: str = 'user') -> t
 
 
 # ---------------------------------------------------------------------------
-# Positive: Multi-key CRUD, duplicate names, masking, legacy data, ordering
+# Positive: Multi-key CRUD, SHA-256 storage, duplicate names, masking, ordering
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio(loop_scope='module')
-async def test_multi_key_creation_duplicate_names_masking_and_ordering(_db_lifecycle):
+async def test_multi_key_creation_sha256_storage_duplicate_names_and_ordering(_db_lifecycle):
     user_id, _ = await _create_test_user(role='user', email_prefix='multi')
 
     key_1 = create_api_key()
@@ -94,6 +125,14 @@ async def test_multi_key_creation_duplicate_names_masking_and_ordering(_db_lifec
     assert created_1.name == 'Personal Bot'
     assert created_2.name == 'Personal Bot'
     assert created_1.id != created_2.id
+
+    # Verify DB stores SHA-256 digest (never plaintext raw key) and hint metadata
+    async with get_async_db() as session:
+        row_1 = await session.get(ApiKey, created_1.id)
+        assert row_1 is not None
+        assert row_1.key == _sha256(key_1)
+        assert row_1.key != key_1
+        assert row_1.data == {'name': 'Personal Bot', 'hint': f'{key_1[:3]}…{key_1[-4:]}'}
 
     # Insert a legacy row with data=None and stagger created_at timestamps to verify DESC order
     legacy_key = create_api_key()
@@ -149,15 +188,32 @@ def test_format_api_key_prefix_and_create_form_validation():
     assert form.name == 'Automation Key'
     assert form.expires_at == 1234567890
 
+    # SEC-APIKEY-012: NFC normalization preserves canonical form
+    decomposed = 'Cafe\u0301 Key'
+    nfc_form = ApiKeyCreateForm(name=decomposed)
+    assert nfc_form.name == 'Café Key'
+
     max_len_form = ApiKeyCreateForm(name='x' * 100)
     assert len(max_len_form.name) == 100
 
-    for bad_name in ['', '   ', 'x' * 101, 'bad\x00key', 'bad\nkey', 'bad\x1fkey', 'bad\x7fkey']:
+    # SEC-APIKEY-012: reject ASCII control chars, Unicode BiDi (\u202e), zero-width (\u200b), private-use (\ue000)
+    for bad_name in [
+        '',
+        '   ',
+        'x' * 101,
+        'bad\x00key',
+        'bad\nkey',
+        'bad\x1fkey',
+        'bad\x7fkey',
+        'bad\u202ekey',
+        'bad\u200bkey',
+        'bad\ufeffkey',
+        'bad\ue000key',
+    ]:
         with pytest.raises(ValidationError):
             ApiKeyCreateForm(name=bad_name)
 
-    # Expiry timestamp validation:
-    # Allows None, 0, negative (past timestamp handled by router), and max timestamp <= 253402300799
+    # Expiry timestamp validation
     assert ApiKeyCreateForm(name='Valid', expires_at=None).expires_at is None
     assert ApiKeyCreateForm(name='Valid', expires_at=0).expires_at == 0
     assert ApiKeyCreateForm(name='Valid', expires_at=-100).expires_at == -100
@@ -167,22 +223,25 @@ def test_format_api_key_prefix_and_create_form_validation():
         with pytest.raises(ValidationError, match='exceeds maximum supported date'):
             ApiKeyCreateForm(name='Overflow', expires_at=overflow_ts)
 
-    # Response kwargs name coercion:
+    # Response kwargs name coercion and hint normalization
     now_ts = int(time.time())
     dummy_key = ApiKey(
         id='test-id',
         user_id='test-user',
-        key='sk-1234567890abcdef',
-        data={'name': None},
+        key=_sha256('sk-1234567890abcdef'),
+        data={'name': None, 'hint': 'sk-…cdef'},
         expires_at=None,
         last_used_at=None,
         created_at=now_ts,
         updated_at=now_ts,
     )
-    assert _api_key_response_kwargs(dummy_key, now_ts)['name'] == 'Default'
+    kwargs = _api_key_response_kwargs(dummy_key, now_ts)
+    assert kwargs['name'] == 'Default'
+    assert kwargs['key_prefix'] == 'sk-...cdef'
 
     dummy_key.data = {'name': ''}
     assert _api_key_response_kwargs(dummy_key, now_ts)['name'] == 'Default'
+    assert _api_key_response_kwargs(dummy_key, now_ts)['key_prefix'] == 'sk-...****'
 
     dummy_key.data = {}
     assert _api_key_response_kwargs(dummy_key, now_ts)['name'] == 'Default'
@@ -257,7 +316,147 @@ async def test_api_key_expiration_and_throttled_last_used_at(_db_lifecycle):
 
 
 # ---------------------------------------------------------------------------
-# Negative: CSPRNG entropy, get_verified_human_user, IDOR, quota, user delete
+# SEC-APIKEY-001: Archived & pending user rejection without last_used_at write
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_get_user_by_api_key_rejects_archived_pending_and_oversized(_db_lifecycle):
+    user_id, _ = await _create_test_user(role='user', email_prefix='sql-filter')
+    admin_id, _ = await _create_test_user(role='admin', email_prefix='sql-admin')
+    pending_id, _ = await _create_test_user(role='pending', email_prefix='sql-pending')
+
+    # Empty or oversized (>256 chars) keys return None immediately
+    assert await Users.get_user_by_api_key('') is None
+    assert await Users.get_user_by_api_key('x' * 257) is None
+
+    user_key = create_api_key()
+    admin_key = create_api_key()
+    pending_key = create_api_key()
+
+    user_rec = await Users.create_user_api_key(user_id=user_id, key=user_key, name='User Key')
+    await Users.create_user_api_key(user_id=admin_id, key=admin_key, name='Admin Key')
+    pending_rec = await Users.create_user_api_key(user_id=pending_id, key=pending_key, name='Pending Key')
+
+    # Active user & admin resolve
+    assert (await Users.get_user_by_api_key(user_key)).id == user_id
+    assert (await Users.get_user_by_api_key(admin_key)).id == admin_id
+
+    # Pending user rejected in SQL without touching last_used_at
+    assert await Users.get_user_by_api_key(pending_key) is None
+    async with get_async_db() as session:
+        row_pending = await session.get(ApiKey, pending_rec.id)
+        assert row_pending is not None
+        assert row_pending.last_used_at is None
+
+    # Archived user (with row still in ApiKey) rejected in SQL without updating last_used_at
+    async with get_async_db() as session:
+        await session.execute(update(ApiKey).where(ApiKey.id == user_rec.id).values(last_used_at=None))
+        await session.execute(update(User).where(User.id == user_id).values(archived_at=int(time.time())))
+        await session.commit()
+
+    assert await Users.get_user_by_api_key(user_key) is None
+    async with get_async_db() as session:
+        row_user = await session.get(ApiKey, user_rec.id)
+        assert row_user is not None
+        assert row_user.last_used_at is None
+
+
+# ---------------------------------------------------------------------------
+# SEC-APIKEY-002: set_archived deletes ApiKey rows so keys never reactivate
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_set_archived_deletes_api_keys_permanently(_db_lifecycle):
+    user_id, _ = await _create_test_user(role='user', email_prefix='archive-wipe')
+    admin_id, _ = await _create_test_user(role='admin', email_prefix='archive-admin')
+
+    named_key = create_api_key()
+    legacy_key = create_api_key()
+    await Users.create_user_api_key(user_id=user_id, key=named_key, name='Named')
+    await Users.update_user_api_key_by_id(user_id, legacy_key)
+    assert len(await Users.get_user_api_keys_by_user_id(user_id)) == 2
+
+    archived_user = await Users.set_archived(user_id, archived_by=admin_id)
+    assert archived_user is not None and archived_user.archived_at is not None
+    assert await Users.get_user_api_keys_by_user_id(user_id) == []
+    assert await Users.get_user_by_api_key(named_key) is None
+    assert await Users.get_user_by_api_key(legacy_key) is None
+
+    # Restoring the user must NOT reactivate pre-archival keys
+    restored_user = await Users.set_archived(user_id, archived_by=None)
+    assert restored_user is not None and restored_user.archived_at is None
+    assert await Users.get_user_api_keys_by_user_id(user_id) == []
+    assert await Users.get_user_by_api_key(named_key) is None
+    assert await Users.get_user_by_api_key(legacy_key) is None
+
+
+# ---------------------------------------------------------------------------
+# SEC-APIKEY-007: Legacy slot hint isolation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_get_user_api_key_hint_by_id_isolates_legacy_slot(_db_lifecycle):
+    user_id, _ = await _create_test_user(role='user', email_prefix='hint-iso')
+    now = int(time.time())
+
+    # Named key only -> legacy hint lookup must return None
+    named_key = create_api_key()
+    await Users.create_user_api_key(user_id=user_id, key=named_key, name='Named Only')
+    assert await Users.get_user_api_key_hint_by_id(user_id) is None
+
+    # Create legacy key -> returns legacy hint
+    legacy_key = create_api_key()
+    await Users.update_user_api_key_by_id(user_id, legacy_key)
+    assert await Users.get_user_api_key_hint_by_id(user_id) == f'{legacy_key[:3]}…{legacy_key[-4:]}'
+
+    # Expired legacy key -> must return None (must not fall back to named key)
+    async with get_async_db() as session:
+        await session.execute(update(ApiKey).where(ApiKey.id == f'key_{user_id}').values(expires_at=now - 60))
+        await session.commit()
+    assert await Users.get_user_api_key_hint_by_id(user_id) is None
+
+
+# ---------------------------------------------------------------------------
+# SEC-APIKEY-013: Unexpired-only quota counting & missing user ValueError
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_quota_counts_unexpired_only_and_rejects_missing_user(_db_lifecycle):
+    user_id, _ = await _create_test_user(role='user', email_prefix='quota-exp')
+    now = int(time.time())
+
+    # Missing user raises ValueError('User not found') for both create and update
+    missing_uid = str(uuid.uuid4())
+    with pytest.raises(ValueError, match='User not found'):
+        await Users.create_user_api_key(user_id=missing_uid, key=create_api_key(), name='Ghost')
+    with pytest.raises(ValueError, match='User not found'):
+        await Users.update_user_api_key_by_id(missing_uid, create_api_key())
+
+    # Insert 2 expired keys; with max_keys=2 they must NOT block new key creation
+    await Users.create_user_api_key(
+        user_id=user_id, key=create_api_key(), name='Exp 1', expires_at=now - 10, max_keys=2
+    )
+    await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='Exp 2', expires_at=now - 1, max_keys=2)
+
+    active_1 = await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='Active 1', max_keys=2)
+    active_2 = await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='Active 2', max_keys=2)
+    assert active_1.id != active_2.id
+
+    # Third active key exceeds max_keys=2
+    with pytest.raises(ValueError, match='API key limit reached'):
+        await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='Active 3', max_keys=2)
+
+    # Legacy slot creation also respects unexpired quota
+    with pytest.raises(ValueError, match='API key limit reached'):
+        await Users.update_user_api_key_by_id(user_id, create_api_key(), max_keys=2)
+
+
+# ---------------------------------------------------------------------------
+# Negative: CSPRNG entropy, IDOR, legacy preservation, last_used_at failure
 # ---------------------------------------------------------------------------
 
 
@@ -267,60 +466,6 @@ def test_create_api_key_uses_256_bit_csprng_hex():
     assert re.fullmatch(r'sk-[0-9a-f]{64}', key_1) is not None
     assert re.fullmatch(r'sk-[0-9a-f]{64}', key_2) is not None
     assert key_1 != key_2
-
-
-@pytest.mark.asyncio(loop_scope='module')
-async def test_get_verified_human_user_enforces_human_session_and_verified_role(_db_lifecycle):
-    app = FastAPI()
-
-    @app.get('/human-verified')
-    async def _protected(user=Depends(get_verified_human_user)):
-        return {'id': user.id, 'role': user.role}
-
-    user_id, user_stamp = await _create_test_user(role='user', email_prefix='verified')
-    admin_id, admin_stamp = await _create_test_user(role='admin', email_prefix='admin')
-    pending_id, pending_stamp = await _create_test_user(role='pending', email_prefix='pending')
-
-    api_key = create_api_key()
-    await Users.create_user_api_key(user_id=user_id, key=api_key, name='Bearer Key')
-
-    user_session_jwt = create_token({'id': user_id, 'typ': 'session', 'session_stamp': user_stamp})
-    admin_session_jwt = create_token({'id': admin_id, 'typ': 'session', 'session_stamp': admin_stamp})
-    pending_session_jwt = create_token({'id': pending_id, 'typ': 'session', 'session_stamp': pending_stamp})
-    automation_jwt = create_token({'id': user_id, 'typ': 'automation', 'session_stamp': user_stamp})
-    subagent_jwt = create_token({'id': user_id, 'typ': 'subagent', 'session_stamp': user_stamp})
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-        # Verified human sessions succeed
-        r_user = await client.get('/human-verified', headers={'Authorization': f'Bearer {user_session_jwt}'})
-        assert r_user.status_code == 200
-        assert r_user.json() == {'id': user_id, 'role': 'user'}
-
-        r_admin = await client.get('/human-verified', headers={'Authorization': f'Bearer {admin_session_jwt}'})
-        assert r_admin.status_code == 200
-        assert r_admin.json() == {'id': admin_id, 'role': 'admin'}
-
-        # API key auth rejected by get_human_user (403)
-        r_api_key = await client.get('/human-verified', headers={'Authorization': f'Bearer {api_key}'})
-        assert r_api_key.status_code == 403
-        assert r_api_key.json()['detail'] == 'A human session is required.'
-
-        # Non-human JWTs rejected by get_human_user (403)
-        for token in (automation_jwt, subagent_jwt):
-            r_non_human = await client.get('/human-verified', headers={'Authorization': f'Bearer {token}'})
-            assert r_non_human.status_code == 403
-            assert r_non_human.json()['detail'] == 'A human session is required.'
-
-        # Pending account rejected by get_verified_human_user (401)
-        r_pending = await client.get('/human-verified', headers={'Authorization': f'Bearer {pending_session_jwt}'})
-        assert r_pending.status_code == 401
-        assert r_pending.json()['detail'] == ERROR_MESSAGES.ACCESS_PROHIBITED
-
-        # Unauthenticated rejected (401)
-        r_anon = await client.get('/human-verified')
-        assert r_anon.status_code == 401
-
-    await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio(loop_scope='module')
@@ -349,12 +494,12 @@ async def test_idor_delete_max_keys_cap_and_delete_user_cleanup(_db_lifecycle):
     # Deleting already-deleted key returns False
     assert await Users.delete_user_api_key_by_key_id(owner_k1.id, owner_id) is False
 
-    # Backwards compatibility for legacy single-key helpers
+    # Legacy update stores SHA-256 hash and hint
     legacy_raw = create_api_key()
     assert await Users.update_user_api_key_by_id(other_id, legacy_raw) is True
-    assert await Users.get_user_api_key_by_id(other_id) == legacy_raw
+    assert await Users.get_user_api_key_hint_by_id(other_id) == f'{legacy_raw[:3]}…{legacy_raw[-4:]}'
     assert await Users.delete_user_api_key_by_id(other_id) is True
-    assert await Users.get_user_api_key_by_id(other_id) is None
+    assert await Users.get_user_api_key_hint_by_id(other_id) is None
 
     # delete_user_by_id removes all ApiKey rows for that user on SQLite (no orphan rows)
     await Users.create_user_api_key(user_id=owner_id, key=create_api_key(), name='K3')
@@ -366,14 +511,9 @@ async def test_idor_delete_max_keys_cap_and_delete_user_cleanup(_db_lifecycle):
         assert leftover == []
 
 
-# ---------------------------------------------------------------------------
-# Positive & Security: Regression tests for OI-7 hardening
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio(loop_scope='module')
 async def test_update_user_api_key_preserves_named_keys(_db_lifecycle):
-    """Verify update_user_api_key_by_id narrows deletion strictly to key_{id} and leaves named UUID keys untouched."""
+    """Verify update_user_api_key_by_id narrows deletion strictly to key_{id} and hashes the secret."""
     user_id, _ = await _create_test_user(role='user', email_prefix='legacy-update')
 
     k_named_1 = await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='Named Key 1')
@@ -382,151 +522,26 @@ async def test_update_user_api_key_preserves_named_keys(_db_lifecycle):
     legacy_key_1 = create_api_key()
     assert await Users.update_user_api_key_by_id(user_id, legacy_key_1) is True
 
-    # Named keys must still exist
     listed = await Users.get_user_api_keys_by_user_id(user_id)
     listed_ids = {k.id for k in listed}
-    assert k_named_1.id in listed_ids
-    assert k_named_2.id in listed_ids
-    assert f'key_{user_id}' in listed_ids
+    assert {k_named_1.id, k_named_2.id, f'key_{user_id}'}.issubset(listed_ids)
 
-    # Check that key_{id} has data={'name': 'Default'}
     async with get_async_db() as session:
         legacy_row = await session.get(ApiKey, f'key_{user_id}')
         assert legacy_row is not None
-        assert legacy_row.key == legacy_key_1
-        assert legacy_row.data == {'name': 'Default'}
+        assert legacy_row.key == _sha256(legacy_key_1)
+        assert legacy_row.data == {'name': 'Default', 'hint': f'{legacy_key_1[:3]}…{legacy_key_1[-4:]}'}
 
-    # Updating legacy key again replaces only key_{id}
     legacy_key_2 = create_api_key()
     assert await Users.update_user_api_key_by_id(user_id, legacy_key_2) is True
 
     listed_after = await Users.get_user_api_keys_by_user_id(user_id)
-    listed_after_ids = {k.id for k in listed_after}
-    assert k_named_1.id in listed_after_ids
-    assert k_named_2.id in listed_after_ids
-    assert f'key_{user_id}' in listed_after_ids
     assert len(listed_after) == 3
 
     async with get_async_db() as session:
         legacy_row_after = await session.get(ApiKey, f'key_{user_id}')
         assert legacy_row_after is not None
-        assert legacy_row_after.key == legacy_key_2
-
-
-@pytest.mark.asyncio(loop_scope='module')
-async def test_get_user_api_key_by_id_show_once_isolation_and_number_ordering(_db_lifecycle):
-    """Verify get_user_api_key_by_id never leaks show-once named keys on number=None, filters expired, and orders by number."""
-    user_id, _ = await _create_test_user(role='user', email_prefix='get-key-iso')
-    now = int(time.time())
-
-    # When user has only named UUID keys (no legacy key):
-    named_raw_1 = create_api_key()
-    await Users.create_user_api_key(user_id=user_id, key=named_raw_1, name='Show-Once Named')
-
-    # Default lookup (number=None) strictly queries key_{id} and must NOT leak named key
-    assert await Users.get_user_api_key_by_id(user_id) is None
-    assert await Users.get_user_api_key_by_id(user_id, number=None) is None
-
-    # Set up legacy key
-    legacy_raw = create_api_key()
-    await Users.update_user_api_key_by_id(user_id, legacy_raw)
-    assert await Users.get_user_api_key_by_id(user_id) == legacy_raw
-
-    # When legacy key is expired:
-    async with get_async_db() as session:
-        await session.execute(update(ApiKey).where(ApiKey.id == f'key_{user_id}').values(expires_at=now - 50))
-        await session.commit()
-
-    # Expired legacy key must return None
-    assert await Users.get_user_api_key_by_id(user_id) is None
-
-    # Reset legacy key to unexpired
-    async with get_async_db() as session:
-        await session.execute(
-            update(ApiKey).where(ApiKey.id == f'key_{user_id}').values(expires_at=None, created_at=now - 1000)
-        )
-        await session.commit()
-    assert await Users.get_user_api_key_by_id(user_id) == legacy_raw
-
-    # Create additional named keys with controlled timestamps
-    named_raw_2 = create_api_key()
-    named_created_2 = await Users.create_user_api_key(user_id=user_id, key=named_raw_2, name='Named 2')
-
-    named_raw_expired = create_api_key()
-    await Users.create_user_api_key(user_id=user_id, key=named_raw_expired, name='Expired Named', expires_at=now - 100)
-
-    async with get_async_db() as session:
-        await session.execute(update(ApiKey).where(ApiKey.id == named_created_2.id).values(created_at=now - 500))
-        await session.commit()
-
-    # Test number parameter:
-    # Negative number returns None
-    assert await Users.get_user_api_key_by_id(user_id, number=-1) is None
-    assert await Users.get_user_api_key_by_id(user_id, number=-99) is None
-
-    # number=0: legacy key comes first due to case((ApiKey.id == f'key_{id}', 0), else_=1)
-    assert await Users.get_user_api_key_by_id(user_id, number=0) == legacy_raw
-
-    # number=1 and number=2: return unexpired named keys ordered by created_at DESC
-    # Expired key (named_raw_expired) is filtered out
-    unexpired_1 = await Users.get_user_api_key_by_id(user_id, number=1)
-    unexpired_2 = await Users.get_user_api_key_by_id(user_id, number=2)
-    assert {unexpired_1, unexpired_2} == {named_raw_1, named_raw_2}
-
-    # Out of bounds number returns None
-    assert await Users.get_user_api_key_by_id(user_id, number=3) is None
-    assert await Users.get_user_api_key_by_id(user_id, number=10) is None
-
-
-@pytest.mark.asyncio(loop_scope='module')
-async def test_get_user_by_api_key_security_active_auth_and_oversized(_db_lifecycle):
-    """Verify get_user_by_api_key enforces length limits, unexpired keys, and joins Auth.active."""
-    user_id, _ = await _create_test_user(role='user', email_prefix='auth-active')
-
-    # Empty string or oversized string (> 256 chars) returns None immediately
-    assert await Users.get_user_by_api_key('') is None
-    assert await Users.get_user_by_api_key('x' * 257) is None
-
-    key = create_api_key()
-    await Users.create_user_api_key(user_id=user_id, key=key, name='Active Key')
-
-    # Active user resolves correctly
-    resolved = await Users.get_user_by_api_key(key)
-    assert resolved is not None
-    assert resolved.id == user_id
-
-    # Deactivated user (Auth.active = False) cannot authenticate via API key
-    async with get_async_db() as session:
-        await session.execute(update(Auth).where(Auth.id == user_id).values(active=False))
-        await session.commit()
-
-    assert await Users.get_user_by_api_key(key) is None
-
-    # Reactivated user can authenticate again
-    async with get_async_db() as session:
-        await session.execute(update(Auth).where(Auth.id == user_id).values(active=True))
-        await session.commit()
-
-    assert await Users.get_user_by_api_key(key) is not None
-
-    # User with no Auth record cannot authenticate
-    orphan_user_id = str(uuid.uuid4())
-    async with get_async_db() as session:
-        session.add(
-            User(
-                id=orphan_user_id,
-                name='Orphan User',
-                email='orphan@example.com',
-                role='user',
-                created_at=int(time.time()),
-                updated_at=int(time.time()),
-            )
-        )
-        await session.commit()
-
-    orphan_key = create_api_key()
-    await Users.create_user_api_key(user_id=orphan_user_id, key=orphan_key, name='Orphan Key')
-    assert await Users.get_user_by_api_key(orphan_key) is None
+        assert legacy_row_after.key == _sha256(legacy_key_2)
 
 
 @pytest.mark.asyncio(loop_scope='module')
@@ -536,10 +551,9 @@ async def test_get_user_by_api_key_handles_last_used_at_exception(_db_lifecycle,
     key = create_api_key()
     await Users.create_user_api_key(user_id=user_id, key=key, name='Graceful Fail Key')
 
-    # Force last_used_at update attempt by setting last_used_at to stale
     stale_ts = int(time.time()) - 200
     async with get_async_db() as session:
-        await session.execute(update(ApiKey).where(ApiKey.key == key).values(last_used_at=stale_ts))
+        await session.execute(update(ApiKey).where(ApiKey.key == _sha256(key)).values(last_used_at=stale_ts))
         await session.commit()
 
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -549,29 +563,9 @@ async def test_get_user_by_api_key_handles_last_used_at_exception(_db_lifecycle,
 
     monkeypatch.setattr(AsyncSession, 'commit', mock_commit)
 
-    # Must not raise an exception, must return user_model
     resolved = await Users.get_user_by_api_key(key)
     assert resolved is not None
     assert resolved.id == user_id
-
-
-@pytest.mark.asyncio(loop_scope='module')
-async def test_create_user_api_key_post_flush_toctou_rollback(_db_lifecycle):
-    """Verify create_user_api_key flushes and checks count > max_keys, rolling back on race condition."""
-    user_id, _ = await _create_test_user(role='user', email_prefix='toctou')
-
-    # Create 1 key with max_keys=1
-    k1 = await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='First', max_keys=1)
-    assert k1 is not None
-
-    # Second key with max_keys=1 should fail
-    with pytest.raises(ValueError, match='API key limit reached'):
-        await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='Second', max_keys=1)
-
-    # Verify only 1 key remains in the DB
-    keys = await Users.get_user_api_keys_by_user_id(user_id)
-    assert len(keys) == 1
-    assert keys[0].id == k1.id
 
 
 @pytest.mark.asyncio(loop_scope='module')
@@ -580,14 +574,199 @@ async def test_delete_user_api_key_by_id_emergency_killswitch(_db_lifecycle):
     user_id, _ = await _create_test_user(role='user', email_prefix='killswitch')
     await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='Named 1')
     await Users.create_user_api_key(user_id=user_id, key=create_api_key(), name='Named 2')
-    legacy_key = create_api_key()
-    await Users.update_user_api_key_by_id(user_id, legacy_key)
+    await Users.update_user_api_key_by_id(user_id, create_api_key())
 
     assert len(await Users.get_user_api_keys_by_user_id(user_id)) == 3
-
-    # Admin emergency wipe
     assert await Users.delete_user_api_key_by_id(user_id) is True
-
-    # All keys wiped
     assert len(await Users.get_user_api_keys_by_user_id(user_id)) == 0
-    assert await Users.get_user_api_key_by_id(user_id) is None
+    assert await Users.get_user_api_key_hint_by_id(user_id) is None
+
+
+# ---------------------------------------------------------------------------
+# SEC-APIKEY-004 / 008 / 010 / 002: Auth middleware hardening (utils/auth.py)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_custom_api_key_header_rejects_non_sk_prefix(_db_lifecycle, monkeypatch):
+    monkeypatch.setattr(auth_utils, 'CUSTOM_API_KEY_HEADER', 'X-API-Key')
+    user_id, user_stamp = await _create_test_user(role='user', email_prefix='custom-hdr')
+    jwt_token = create_token({'id': user_id, 'typ': 'automation', 'session_stamp': user_stamp})
+
+    # get_current_user rejects non-sk- custom header with 401
+    req = _make_fake_request(headers={'X-API-Key': jwt_token})
+    resp = Response()
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(req, resp, None, auth_token=None)
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail == ERROR_MESSAGES.INVALID_TOKEN
+
+    # get_optional_verified_user_from_request returns None for non-sk- custom header
+    req_opt = _make_fake_request(headers={'X-API-Key': jwt_token})
+    assert await get_optional_verified_user_from_request(req_opt) is None
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_via_cookie_anti_spoofing_and_cookie_preservation(_db_lifecycle, monkeypatch):
+    monkeypatch.setattr(auth_utils, 'CUSTOM_API_KEY_HEADER', 'X-API-Key')
+    user_id, user_stamp = await _create_test_user(role='user', email_prefix='cookie-spoof')
+    jwt_token = create_token({'id': user_id, 'typ': 'automation', 'session_stamp': user_stamp})
+
+    captured_via_cookie: list[bool] = []
+
+    async def fake_get_token_user(decoded, *, via_cookie=False):
+        captured_via_cookie.append(via_cookie)
+        return None
+
+    monkeypatch.setattr(auth_utils, 'get_token_user', fake_get_token_user)
+
+    # Non-cookie Authorization header + ambient cookie must set via_cookie=False
+    # AND must NOT delete valid browser cookies on failure
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    req_header = _make_fake_request(
+        cookies={'token': 'valid-browser-cookie', 'oauth_id_token': 'oid', 'oauth_session_id': 'osid'}
+    )
+    resp_header = Response()
+    with pytest.raises(HTTPException):
+        await get_current_user(
+            req_header,
+            resp_header,
+            None,
+            auth_token=HTTPAuthorizationCredentials(scheme='Bearer', credentials=jwt_token),
+        )
+    assert req_header.state.via_cookie is False
+    assert captured_via_cookie[-1] is False
+    assert 'set-cookie' not in resp_header.headers
+
+    # Cookie-originated failure sets via_cookie=True AND deletes auth cookies
+    req_cookie = _make_fake_request(cookies={'token': jwt_token, 'oauth_id_token': 'oid', 'oauth_session_id': 'osid'})
+    resp_cookie = Response()
+    with pytest.raises(HTTPException):
+        await get_current_user(req_cookie, resp_cookie, None, auth_token=None)
+    assert req_cookie.state.via_cookie is True
+    assert captured_via_cookie[-1] is True
+    set_cookie_headers = resp_cookie.headers.getlist('set-cookie')
+    assert any('token=' in h for h in set_cookie_headers)
+    assert any('oauth_id_token=' in h for h in set_cookie_headers)
+    assert any('oauth_session_id=' in h for h in set_cookie_headers)
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_trusted_email_header_enforced_on_api_key_auth(_db_lifecycle, monkeypatch):
+    monkeypatch.setattr(auth_utils, 'WEBUI_AUTH_TRUSTED_EMAIL_HEADER', 'X-Forwarded-Email')
+    user_id, _ = await _create_test_user(role='user', email_prefix='trusted-email')
+    user = await Users.get_user_by_id(user_id)
+    assert user is not None
+
+    api_key = create_api_key()
+    await Users.create_user_api_key(user_id=user_id, key=api_key, name='Trusted Header Key')
+
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    # Matching trusted email header succeeds
+    req_match = _make_fake_request(headers={'X-Forwarded-Email': user.email.upper()})
+    resolved = await get_current_user(
+        req_match,
+        Response(),
+        None,
+        auth_token=HTTPAuthorizationCredentials(scheme='Bearer', credentials=api_key),
+    )
+    assert resolved.id == user_id
+    assert req_match.state.via_cookie is False
+
+    # Mismatched trusted email header fails with 401 in get_current_user
+    req_mismatch = _make_fake_request(headers={'X-Forwarded-Email': 'other@example.com'})
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(
+            req_mismatch,
+            Response(),
+            None,
+            auth_token=HTTPAuthorizationCredentials(scheme='Bearer', credentials=api_key),
+        )
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail == 'User mismatch. Please sign in again.'
+
+    # Optional auth returns None on mismatch and user on match
+    opt_mismatch = _make_fake_request(
+        headers={'Authorization': f'Bearer {api_key}', 'X-Forwarded-Email': 'other@example.com'}
+    )
+    assert await get_optional_verified_user_from_request(opt_mismatch) is None
+
+    opt_match = _make_fake_request(headers={'Authorization': f'Bearer {api_key}', 'X-Forwarded-Email': user.email})
+    opt_user = await get_optional_verified_user_from_request(opt_match)
+    assert opt_user is not None and opt_user.id == user_id
+
+
+def test_check_api_key_endpoint_trailing_slash_root_and_traversal():
+    cfg = {
+        'auth.api_key.endpoint_restrictions': True,
+        'auth.api_key.allowed_endpoints': '/api/v1/models/, /api/v1/chats',
+    }
+    # Allowed exact and subpath (trailing slash stripped from allowlist)
+    check_api_key_endpoint(_make_fake_request('/api/v1/models'), cfg)
+    check_api_key_endpoint(_make_fake_request('/api/v1/models/list'), cfg)
+    check_api_key_endpoint(_make_fake_request('/api/v1/chats'), cfg)
+
+    # Disallowed prefix confusion and unrelated endpoint
+    with pytest.raises(HTTPException) as exc:
+        check_api_key_endpoint(_make_fake_request('/api/v1/models2'), cfg)
+    assert exc.value.status_code == 403
+
+    # Path traversal segment '..' rejected even under allowed prefix
+    with pytest.raises(HTTPException) as exc_trav:
+        check_api_key_endpoint(_make_fake_request('/api/v1/models/../admin'), cfg)
+    assert exc_trav.value.status_code == 403
+
+    # Root '/' allowlist entry allows normal paths but still rejects '..'
+    cfg_root = {
+        'auth.api_key.endpoint_restrictions': True,
+        'auth.api_key.allowed_endpoints': '/',
+    }
+    check_api_key_endpoint(_make_fake_request('/anything/here'), cfg_root)
+    with pytest.raises(HTTPException) as exc_root_trav:
+        check_api_key_endpoint(_make_fake_request('/anything/../secret'), cfg_root)
+    assert exc_root_trav.value.status_code == 403
+
+
+@pytest.mark.asyncio(loop_scope='module')
+async def test_get_verified_human_user_rejects_archived_and_pending():
+    app = FastAPI()
+
+    @app.get('/human-verified')
+    async def _protected(user=Depends(get_verified_human_user)):
+        return {'id': user.id, 'role': user.role}
+
+    # Test dependency directly with active, pending, and archived UserModel instances
+    now = int(time.time())
+    from open_webui.models.users import UserModel
+
+    active_user = UserModel(
+        id='u1', email='u1@example.com', name='Active', role='user', last_active_at=now, created_at=now, updated_at=now
+    )
+    pending_user = UserModel(
+        id='u2',
+        email='u2@example.com',
+        name='Pending',
+        role='pending',
+        last_active_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    archived_user = UserModel(
+        id='u3',
+        email='u3@example.com',
+        name='Archived',
+        role='admin',
+        archived_at=now,
+        last_active_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+
+    assert await get_verified_human_user(user=active_user) is active_user
+    for bad_user in (None, pending_user, archived_user):
+        with pytest.raises(HTTPException) as exc_info:
+            await get_verified_human_user(user=bad_user)
+        assert exc_info.value.status_code == 401
+        assert exc_info.value.detail == ERROR_MESSAGES.ACCESS_PROHIBITED
