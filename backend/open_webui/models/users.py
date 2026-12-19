@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import logging
 import time
+import unicodedata
+import uuid
 from typing import Literal, Optional
 from open_webui.env import DATABASE_USER_ACTIVE_STATUS_UPDATE_INTERVAL
 from open_webui.internal.db import Base, JSONField, get_async_db_context
@@ -35,6 +38,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = logging.getLogger(__name__)
 
 # User DB Schema
 # Let every name entrusted to these records find its place,
@@ -277,6 +282,79 @@ class ApiKeyModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+MAX_API_KEYS_PER_USER = 50
+
+
+def format_api_key_prefix(raw_key: str) -> str:
+    """Return a masked API key preview showing only the last 4 characters."""
+    if not raw_key or len(raw_key) < 7:
+        return 'sk-...****'
+    return f'sk-...{raw_key[-4:]}'
+
+
+def _api_key_response_kwargs(row: ApiKey, now: int) -> dict:
+    """Map an ApiKey ORM row to ApiKeyResponse fields without exposing the raw secret."""
+    data = row.data if isinstance(row.data, dict) else {}
+    raw_name = data.get('name')
+    name = str(raw_name) if raw_name not in (None, '') else 'Default'
+    hint = data.get('hint')
+    if isinstance(hint, str) and hint:
+        key_prefix = hint.replace('…', '...')
+    elif isinstance(row.key, str) and row.key.startswith('sk-'):
+        key_prefix = format_api_key_prefix(row.key)
+    else:
+        key_prefix = 'sk-...****'
+    is_expired = row.expires_at is not None and row.expires_at <= now
+    return {
+        'id': row.id,
+        'name': name,
+        'key_prefix': key_prefix,
+        'expires_at': row.expires_at,
+        'last_used_at': row.last_used_at,
+        'created_at': row.created_at,
+        'updated_at': row.updated_at,
+        'is_expired': is_expired,
+    }
+
+
+class ApiKeyCreateForm(BaseModel):
+    name: str
+    expires_at: int | None = None
+
+    @field_validator('name')
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        v = unicodedata.normalize('NFC', v)
+        if any(unicodedata.category(ch) in {'Cc', 'Cf', 'Cn', 'Co', 'Cs'} for ch in v):
+            raise ValueError('API key name must not contain control or format characters')
+        v = v.strip()
+        if not 1 <= len(v) <= 100:
+            raise ValueError('API key name must be between 1 and 100 characters')
+        return v
+
+    @field_validator('expires_at')
+    @classmethod
+    def validate_expires_at(cls, v: int | None) -> int | None:
+        if v is not None and v > 253402300799:
+            raise ValueError('API key expiration timestamp exceeds maximum supported date')
+        return v
+
+
+class ApiKeyResponse(BaseModel):
+    id: str
+    name: str
+    key_prefix: str
+    expires_at: int | None = None
+    last_used_at: int | None = None
+    created_at: int
+    updated_at: int
+    is_expired: bool
+
+
+class ApiKeyCreatedResponse(ApiKeyResponse):
+    api_key: str
+
+
 # Forms
 
 
@@ -456,15 +534,43 @@ class UsersTable:
         api_key: str,
         db: AsyncSession | None = None,
     ) -> UserModel | None:
-        """Resolve a user from their API key via a JOIN on the api_key table."""
+        """Resolve a user from an unexpired API key and update last_used_at at most once per 60s."""
+        if not api_key or len(api_key) > 256:
+            return None
+        now = int(time.time())
+        api_key_hash = hashlib.sha256(api_key.encode()).hexdigest()
         async with get_async_db_context(db) as session:
             result = await session.execute(
-                select(User)
+                select(User, ApiKey.id, ApiKey.last_used_at)
                 .join(ApiKey, User.id == ApiKey.user_id)
-                .where(ApiKey.key == hashlib.sha256(api_key.encode()).hexdigest()),
+                .where(
+                    ApiKey.key == api_key_hash,
+                    User.archived_at.is_(None),
+                    User.role.in_({'user', 'admin'}),
+                    or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now),
+                ),
             )
-            user = result.scalars().first()
-            return UserModel.model_validate(user) if user else None
+            row = result.first()
+            if not row:
+                return None
+
+            user, key_id, last_used_at = row
+            user_model = UserModel.model_validate(user)
+            if last_used_at is None or last_used_at <= now - 60:
+                try:
+                    await session.execute(
+                        update(ApiKey)
+                        .where(
+                            ApiKey.id == key_id,
+                            or_(ApiKey.last_used_at.is_(None), ApiKey.last_used_at <= now - 60),
+                        )
+                        .values(last_used_at=now)
+                    )
+                    await session.commit()
+                except Exception as e:
+                    await session.rollback()
+                    log.debug('Failed to update API key last_used_at: %s', e)
+            return user_model
 
     async def get_user_by_email(
         self,
@@ -905,6 +1011,7 @@ class UsersTable:
 
                 await Auths.revoke_sessions_by_user_id(id, db=session)
                 await session.execute(delete(OAuthSession).where(OAuthSession.user_id == id))
+                await session.execute(delete(ApiKey).where(ApiKey.user_id == id))
             now = int(time.time())
             user.archived_at = now if archived_by else None
             user.archived_by = archived_by
@@ -947,28 +1054,75 @@ class UsersTable:
             from open_webui.models.tasks import Task
 
             await session.execute(update(Task).where(Task.assignee_id == id).values(assignee_id=None))
+            await session.execute(delete(ApiKey).where(ApiKey.user_id == id))
             await session.execute(delete(User).where(User.id == id))
             await session.commit()
             return True
 
     async def get_user_api_key_hint_by_id(self, id: str, db: AsyncSession | None = None) -> str | None:
+        now = int(time.time())
         async with get_async_db_context(db) as session:
-            api_key = (await session.execute(select(ApiKey).where(ApiKey.user_id == id))).scalars().first()
+            stmt = (
+                select(ApiKey)
+                .where(
+                    ApiKey.user_id == id,
+                    ApiKey.id == f'key_{id}',
+                    or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now),
+                )
+                .limit(1)
+            )
+            api_key = (await session.execute(stmt)).scalars().first()
             return (api_key.data or {}).get('hint') if api_key else None
 
-    async def update_user_api_key_by_id(self, id: str, api_key: str, db: AsyncSession | None = None) -> bool:
+    async def update_user_api_key_by_id(
+        self,
+        id: str,
+        api_key: str,
+        max_keys: int = MAX_API_KEYS_PER_USER,
+        db: AsyncSession | None = None,
+        revoke_all: bool = False,
+    ) -> bool:
         async with get_async_db_context(db) as session:
-            await session.execute(delete(ApiKey).where(ApiKey.user_id == id))
+            locked_user_id = await session.scalar(select(User.id).where(User.id == id).with_for_update())
+            if locked_user_id is None:
+                raise ValueError('User not found')
             now_ts = int(time.time())
+            if revoke_all:
+                # Revocation and replacement commit together, so a failed insert keeps the old keys.
+                await session.execute(delete(ApiKey).where(ApiKey.user_id == id))
+            existing = await session.scalar(select(ApiKey.id).where(ApiKey.user_id == id, ApiKey.id == f'key_{id}'))
+            if not existing and not revoke_all:
+                count = await session.scalar(
+                    select(func.count())
+                    .select_from(ApiKey)
+                    .where(
+                        ApiKey.user_id == id,
+                        or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now_ts),
+                    )
+                )
+                if (count or 0) >= max_keys:
+                    raise ValueError('API key limit reached')
+
+            await session.execute(delete(ApiKey).where(ApiKey.user_id == id, ApiKey.id == f'key_{id}'))
             new_key = ApiKey(
                 id=f'key_{id}',
                 user_id=id,
                 key=hashlib.sha256(api_key.encode()).hexdigest(),
-                data={'hint': f'{api_key[:3]}…{api_key[-4:]}'},
+                data={'name': 'Default', 'hint': f'{api_key[:3]}…{api_key[-4:]}'},
                 created_at=now_ts,
                 updated_at=now_ts,
             )
             session.add(new_key)
+            await session.flush()
+            # Recount after the insert: with_for_update() is a no-op on SQLite.
+            total = await session.scalar(
+                select(func.count())
+                .select_from(ApiKey)
+                .where(ApiKey.user_id == id, or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now_ts))
+            )
+            if (total or 0) > max_keys:
+                await session.rollback()
+                raise ValueError('API key limit reached')
             await session.commit()
             return True
 
@@ -977,6 +1131,94 @@ class UsersTable:
             await session.execute(delete(ApiKey).where(ApiKey.user_id == id))
             await session.commit()
             return True
+
+    async def create_user_api_key(
+        self,
+        user_id: str,
+        key: str,
+        name: str,
+        expires_at: int | None = None,
+        max_keys: int = MAX_API_KEYS_PER_USER,
+        db: AsyncSession | None = None,
+    ) -> ApiKeyCreatedResponse:
+        """Create a named API key for a user while enforcing the per-user key cap."""
+        async with get_async_db_context(db) as session:
+            locked_user_id = await session.scalar(select(User.id).where(User.id == user_id).with_for_update())
+            if locked_user_id is None:
+                raise ValueError('User not found')
+            now_ts = int(time.time())
+            count = await session.scalar(
+                select(func.count())
+                .select_from(ApiKey)
+                .where(
+                    ApiKey.user_id == user_id,
+                    or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now_ts),
+                )
+            )
+            if (count or 0) >= max_keys:
+                raise ValueError('API key limit reached')
+
+            hint = f'{key[:3]}…{key[-4:]}' if key and len(key) >= 7 else 'sk-…****'
+            new_key = ApiKey(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                key=hashlib.sha256(key.encode()).hexdigest(),
+                data={'name': name, 'hint': hint},
+                expires_at=expires_at,
+                created_at=now_ts,
+                updated_at=now_ts,
+            )
+            session.add(new_key)
+            await session.flush()
+
+            count = await session.scalar(
+                select(func.count())
+                .select_from(ApiKey)
+                .where(
+                    ApiKey.user_id == user_id,
+                    or_(ApiKey.expires_at.is_(None), ApiKey.expires_at > now_ts),
+                )
+            )
+            if (count or 0) > max_keys:
+                await session.rollback()
+                raise ValueError('API key limit reached')
+
+            await session.commit()
+            return ApiKeyCreatedResponse(
+                **_api_key_response_kwargs(new_key, now=now_ts),
+                api_key=key,
+            )
+
+    async def get_user_api_keys_by_user_id(
+        self,
+        user_id: str,
+        db: AsyncSession | None = None,
+    ) -> list[ApiKeyResponse]:
+        """List a user's API keys ordered newest-first with masked prefixes."""
+        async with get_async_db_context(db) as session:
+            now_ts = int(time.time())
+            rows = (
+                (
+                    await session.execute(
+                        select(ApiKey).where(ApiKey.user_id == user_id).order_by(ApiKey.created_at.desc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [ApiKeyResponse(**_api_key_response_kwargs(row, now=now_ts)) for row in rows]
+
+    async def delete_user_api_key_by_key_id(
+        self,
+        key_id: str,
+        user_id: str,
+        db: AsyncSession | None = None,
+    ) -> bool:
+        """Delete a specific API key only when owned by user_id."""
+        async with get_async_db_context(db) as session:
+            result = await session.execute(delete(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == user_id))
+            await session.commit()
+            return bool(result.rowcount and result.rowcount > 0)
 
     async def get_valid_user_ids(self, user_ids: list[str], db: AsyncSession | None = None) -> list[str]:
         async with get_async_db_context(db) as session:

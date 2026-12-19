@@ -613,6 +613,85 @@ export const deleteAPIKey = async (token: string) => {
 	return res;
 };
 
+export type ApiKeyRecord = {
+	id: string;
+	name: string;
+	key_prefix: string;
+	expires_at: number | null;
+	last_used_at: number | null;
+	created_at: number;
+	updated_at: number;
+	is_expired: boolean;
+};
+
+export type ApiKeyCreatedRecord = ApiKeyRecord & {
+	api_key: string;
+};
+
+const apiKeysRequest = async <T>(
+	path: string,
+	method: 'GET' | 'DELETE',
+	token: string = getAccessToken()
+): Promise<T | null> => {
+	let error: unknown = null;
+
+	const res = await fetch(`${WEBUI_API_BASE_URL}${path}`, {
+		method,
+		credentials: 'same-origin',
+		headers: {
+			'Content-Type': 'application/json',
+			...(token && { Authorization: `Bearer ${token}` })
+		}
+	})
+		.then(async (res) => {
+			if (!res.ok) throw await res.json();
+			return (await res.json()) as T;
+		})
+		.catch((err) => {
+			console.error(err);
+			error = err?.detail ?? err;
+			return null;
+		});
+
+	if (error) {
+		throw error;
+	}
+
+	return res;
+};
+
+export const getAPIKeys = async (token: string = getAccessToken()): Promise<ApiKeyRecord[]> => {
+	return (await apiKeysRequest<ApiKeyRecord[]>('/auths/api_keys', 'GET', token)) ?? [];
+};
+
+export const createNamedAPIKey = async (
+	token: string,
+	body: { name: string; expires_at?: number | null }
+): Promise<ApiKeyCreatedRecord> => {
+	const effectiveToken = token || getAccessToken();
+	const response = await confirmedPost('/auths/api_keys', 'key', body, effectiveToken);
+	const result = await response.json().catch(() => null);
+	if (!response.ok) {
+		throw result?.detail ?? 'Failed to create API key';
+	}
+	if (!result) {
+		throw new Error('Failed to create API key');
+	}
+	return result as ApiKeyCreatedRecord;
+};
+
+export const deleteAPIKeyById = async (
+	token: string = getAccessToken(),
+	id: string
+): Promise<boolean> => {
+	const res = await apiKeysRequest<boolean>(
+		`/auths/api_keys/${encodeURIComponent(id)}`,
+		'DELETE',
+		token
+	);
+	return Boolean(res);
+};
+
 export const deleteOAuthSession = async (token: string, provider: string) => {
 	let error = null;
 
