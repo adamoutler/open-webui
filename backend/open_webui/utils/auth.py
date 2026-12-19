@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import logging
 import os
+import secrets
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -49,6 +50,7 @@ log = logging.getLogger(__name__)
 SESSION_SECRET = WEBUI_SECRET_KEY
 ALGORITHM = 'HS256'
 PASSWORD_BCRYPT_MAX_BYTES = 72
+VERIFIED_USER_ROLES = {'user', 'admin'}
 
 # Auth Utils
 
@@ -406,8 +408,7 @@ def extract_token_from_auth_header(auth_header: str):
 
 
 def create_api_key():
-    key = str(uuid.uuid4()).replace('-', '')
-    return f'sk-{key}'
+    return f'sk-{secrets.token_hex(32)}'
 
 
 def get_http_authorization_cred(auth_header: str | None):
@@ -570,6 +571,12 @@ async def get_current_user_by_api_key(request, api_key: str):
             detail=ERROR_MESSAGES.INVALID_TOKEN,
         )
 
+    if user.role not in VERIFIED_USER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
+
     config_values = await Config.get_many(
         'auth.enable_api_keys',
         'user.permissions',
@@ -607,9 +614,6 @@ async def get_current_user_by_api_key(request, api_key: str):
 
     await Users.update_last_active_by_id(user.id)
     return user
-
-
-VERIFIED_USER_ROLES = {'user', 'admin'}
 
 
 def is_verified_user(user: UserModel | None) -> bool:
@@ -849,4 +853,14 @@ async def create_session_response(
 async def get_human_user(request: Request, user=Depends(get_current_user)):
     if request.state.auth_type != 'jwt' or request.state.claims.get('typ', 'session') != 'session':
         raise HTTPException(403, 'A human session is required.')
+    return user
+
+
+async def get_verified_human_user(user=Depends(get_human_user)):
+    """Require an active human session belonging to a verified user role."""
+    if not is_verified_user(user):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
+        )
     return user
